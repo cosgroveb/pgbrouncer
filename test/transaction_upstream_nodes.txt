@@ -1,0 +1,100 @@
+# Transaction-pooling selection from the pinned upstream pgbouncer test tree.
+# Pinned commit: ac3bb6d748cefc9470c2c66e061549a59a072ce3.
+# Each line is a pytest node ID relative to the upstream root.
+#   .venv/bin/python -I test/run_upstream_transaction.py --target rust --build
+#
+# Selection rule: a case is included when its body explicitly selects
+# transaction pooling (admin SET pool_mode, p3x or pTxnPool route, or a
+# temporary config with pool_mode = transaction), or when it exercises
+# prepared-statement virtualization in test_prepared.py or the prepared COPY
+# cases. PgBouncer assigns logical replication streams a dedicated backend.
+# Session-only and statement-only cases have separate pooling semantics.
+#
+# The latency fixture uses Linux tc and USE_SUDO=1 in an isolated network
+# namespace. The two negative server-check cases use Linux and socat.
+# The Close tests require libpq 17 or later.
+
+# Explicit admin switch or temporary config: runtime credential renewal, SHOW CLIENTS
+test/test_admin.py::test_client_states
+test/test_auth.py::test_scram_cached_adhoc_secrets_after_reconnect
+test/test_auth.py::test_scram_passthrough_after_reconnect
+test/test_auth.py::test_change_server_password_reconnect
+test/test_auth.py::test_change_server_password_server_lifetime
+
+# Explicit p3x route, and transaction-boundary COPY with prepared statements
+test/test_copy.py::test_copy_stdin_error_before_copy_done_transaction_pool
+test/test_copy.py::test_copy_stdin_error_before_copy_done_in_transaction
+test/test_copy.py::test_copy_stdin_success_prepared
+test/test_copy.py::test_copy_stdin_error_before_copy_done_prepared
+test/test_copy.py::test_copy_stdin_error_after_copy_done_prepared
+test/test_copy.py::test_copy_stdout_prepared
+
+# Mixed parametrization: only the transaction route is in scope
+test/test_misc.py::test_parameter_status[p3x-transaction]
+
+# Explicit transaction mode: server checks after reuse, per-client state, shutdown boundaries
+test/test_misc.py::test_server_check_query_default_negative
+test/test_misc.py::test_server_check_query_negative
+test/test_misc.py::test_server_check_query_default
+test/test_misc.py::test_server_check_query
+test/test_misc.py::test_track_extra_parameters
+test/test_misc.py::test_default_transaction_read_only
+test/test_misc.py::test_search_path_case_sensitive
+test/test_misc.py::test_newly_paused_client_during_wait_for_servers_shutdown
+test/test_misc.py::test_already_paused_client_during_wait_for_servers_shutdown
+test/test_misc.py::test_unreported_param_startup
+test/test_misc.py::test_session_authorization_tracked
+
+# Prepared-statement virtualization: every case in test_prepared.py
+test/test_prepared.py::test_prepared_statement
+test/test_prepared.py::test_prepared_statement_params
+test/test_prepared.py::test_discard_or_deallocate_all[DISCARD ALL]
+test/test_prepared.py::test_discard_or_deallocate_all[DEALLOCATE ALL]
+test/test_prepared.py::test_parse_larger_than_pkt_buf
+test/test_prepared.py::test_bind_larger_than_pkt_buf
+test/test_prepared.py::test_parse_larger_than_pkt_buf_but_smaller_than_4x
+test/test_prepared.py::test_bind_larger_than_pkt_buf_but_smaller_than_4x
+test/test_prepared.py::test_parse_larger_than_pkt_buf_with_varcache_change
+test/test_prepared.py::test_evict_statement_cache
+test/test_prepared.py::test_evict_statement_cache_pipeline_failure
+test/test_prepared.py::test_prepared_statement_pipeline
+test/test_prepared.py::test_prepared_statement_pipeline_stress
+test/test_prepared.py::test_describe_non_existent_prepared_statement
+test/test_prepared.py::test_close_prepared_statement
+test/test_prepared.py::test_close_batched_with_reused_parse
+test/test_prepared.py::test_close_batched_with_evicting_parse
+test/test_prepared.py::test_statement_name_longer_than_pkt_buf
+test/test_prepared.py::test_prepared_statement_pipeline_error
+test/test_prepared.py::test_prepared_statement_pipeline_error_delayed_sync
+test/test_prepared.py::test_prepared_failed_prepare
+test/test_prepared.py::test_prepared_failed_prepare_pipeline
+test/test_prepared.py::test_prepared_disallow_name_reuse
+test/test_prepared.py::test_pipeline_with_half_pkt_buf_prepare
+test/test_prepared.py::test_pipeline_flushes_on_full_pkt_buf
+test/test_prepared.py::test_pause_before_last_sync
+test/test_prepared.py::test_prepared_statement_pipeline_latency
+test/test_prepared.py::test_prepared_statement_counters
+
+# Explicit transaction base or per-user transaction timeouts (query_wait, idle, client idle, transaction)
+test/test_timeouts.py::test_query_wait_timeout[2-None-None]
+test/test_timeouts.py::test_query_wait_timeout[None-2-None]
+test/test_timeouts.py::test_query_wait_timeout[200-2-None]
+test/test_timeouts.py::test_query_wait_timeout[None-None-2]
+test/test_timeouts.py::test_query_wait_timeout[200-None-2]
+test/test_timeouts.py::test_user_idle_transaction_timeout_negative
+test/test_timeouts.py::test_user_idle_transaction_timeout_override_global
+test/test_timeouts.py::test_user_idle_transaction_timeout
+test/test_timeouts.py::test_user_level_idle_client_timeout_negative
+test/test_timeouts.py::test_user_level_idle_client_timeout
+test/test_timeouts.py::test_user_level_idle_client_timeout_override
+test/test_timeouts.py::test_transaction_timeout_user_overide_global
+test/test_timeouts.py::test_transaction_timeout_user
+test/test_timeouts.py::test_transaction_timeout
+test/test_timeouts.py::test_idle_transaction_timeout
+test/test_timeouts.py::test_query_timeout_when_no_active_query
+
+# The TLS fixture uses pTxnPool to check backend retirement on configuration reload.
+test/test_ssl.py::test_servers_no_disconnect_on_reload_with_no_tls_change
+test/test_ssl.py::test_servers_disconnect_when_changing_tls_config
+test/test_ssl.py::test_servers_disconnect_when_enabling_ssl
+test/test_ssl.py::test_servers_disconnect_when_changing_sslmode

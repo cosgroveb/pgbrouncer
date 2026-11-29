@@ -7,7 +7,10 @@ requires-python = ">=3.10"
 test = [
     "psycopg[binary]>=3.2,<4",
     "pytest>=8,<9",
+    "pytest-asyncio>=1,<2",
     "pytest-timeout>=2,<3",
+    "pytest-xdist>=3,<4",
+    "filelock>=3,<4",
 ]
 
 [build-system]
