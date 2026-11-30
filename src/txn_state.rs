@@ -1,15 +1,15 @@
 //! Runtime control for transaction pooling: the client and server registry,
 //! per-database statistics, pause and shutdown gates, and the admin console.
 //!
-//! Every value reported here comes from live state. A SHOW command reads the
-//! registry when it runs, so nothing is cached or synthesized.
+//! SHOW commands read current configuration and runtime counters. SHOW DATABASES
+//! includes a synthetic row for the built-in admin console database.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt;
 use std::io;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use bytes::Bytes;
@@ -19,7 +19,9 @@ use tokio::sync::{Notify, watch};
 use crate::protocol::{self, FrameReader};
 use crate::transaction::{BoxStream, Runtime};
 use crate::txn_cancel::{CancelBinding, CancelKey};
+use crate::txn_capacity::BackendCapacity;
 use crate::txn_config::{Level, civil_from_days, log};
+use crate::txn_pool::Pool;
 use crate::txn_startup::Login;
 
 const ADMIN_DATABASE: &str = "pgbouncer";
@@ -52,26 +54,15 @@ type SettingCheck = fn(&str) -> Result<String, String>;
 /// Values are stored in `TxnConfig.options` under the key.
 const SETTINGS: &[(&str, SettingCheck)] = &[
     ("pool_mode", check_pool_mode),
-    ("default_pool_size", check_positive),
-    ("max_client_conn", check_positive),
     ("max_prepared_statements", check_count),
-    ("query_wait_timeout", check_seconds),
-    ("query_timeout", check_seconds),
-    ("transaction_timeout", check_seconds),
-    ("idle_transaction_timeout", check_seconds),
-    ("client_idle_timeout", check_seconds),
-    ("client_login_timeout", check_seconds),
-    ("server_lifetime", check_seconds),
-    ("server_idle_timeout", check_seconds),
-    ("server_connect_timeout", check_seconds),
-    ("server_login_retry", check_seconds),
-    ("server_check_delay", check_seconds),
     ("server_check_query", check_text),
     ("server_reset_query", check_text),
     ("server_reset_query_always", check_boolean),
     ("load_balance_hosts", check_load_balance_hosts),
     ("target_session_attrs", check_target_session_attrs),
     ("auth_type", check_auth_type),
+    ("admin_users", check_text),
+    ("stats_users", check_text),
     ("client_tls_sslmode", check_client_tls_sslmode),
     ("server_tls_sslmode", check_server_tls_sslmode),
     ("server_tls_ca_file", check_text),
@@ -88,13 +79,29 @@ const DATABASE_COLUMNS: &[(&str, Kind)] = &[
     ("database", Kind::Text),
     ("force_user", Kind::Text),
     ("pool_size", Kind::Int4),
+    ("min_pool_size", Kind::Int4),
+    ("reserve_pool_size", Kind::Int4),
+    ("server_lifetime", Kind::Int4),
     ("pool_mode", Kind::Text),
     ("load_balance_hosts", Kind::Text),
+    ("max_connections", Kind::Int4),
     ("current_connections", Kind::Int4),
+    ("max_client_connections", Kind::Int4),
     ("current_client_connections", Kind::Int4),
     ("paused", Kind::Int4),
     ("disabled", Kind::Int4),
     ("target_session_attrs", Kind::Text),
+];
+
+const USER_COLUMNS: &[(&str, Kind)] = &[
+    ("name", Kind::Text),
+    ("pool_size", Kind::Text),
+    ("reserve_pool_size", Kind::Text),
+    ("pool_mode", Kind::Text),
+    ("max_user_connections", Kind::Int4),
+    ("current_connections", Kind::Int4),
+    ("max_user_client_connections", Kind::Int4),
+    ("current_client_connections", Kind::Int4),
 ];
 
 const POOL_COLUMNS: &[(&str, Kind)] = &[
@@ -196,38 +203,218 @@ impl Control {
             shared: Arc::new(Shared {
                 registry: Mutex::new(Registry::default()),
                 cancel_keys: Mutex::new(HashMap::new()),
+                backend_capacity: BackendCapacity::default(),
+                pools: Mutex::new(Vec::new()),
                 gate,
                 changed: Notify::new(),
                 started: Instant::now(),
                 client_ids: AtomicU64::new(0),
                 server_ids: AtomicU64::new(0),
-                admitted_clients: std::sync::atomic::AtomicUsize::new(0),
+                admission_counts: Mutex::new(ClientAdmissionCounts::default()),
             }),
         }
     }
 
-    /// Reserves one process-wide client slot until the returned guard drops.
-    pub fn try_admit_client(&self, max: usize) -> Option<ClientAdmission> {
-        let count = &self.shared.admitted_clients;
-        let mut current = count.load(Ordering::Relaxed);
-        loop {
-            if current >= max {
-                return None;
-            }
-            match count.compare_exchange_weak(
-                current,
-                current + 1,
-                Ordering::AcqRel,
-                Ordering::Relaxed,
-            ) {
-                Ok(_) => {
-                    return Some(ClientAdmission {
-                        shared: Arc::clone(&self.shared),
-                    });
+    pub(crate) fn backend_capacity(&self) -> BackendCapacity {
+        self.shared.backend_capacity.clone()
+    }
+
+    /// Returns every allocated backend slot for one logical database.
+    pub(crate) fn backend_connections_for_database(&self, database: &str) -> usize {
+        self.shared.backend_capacity.database_connections(database)
+    }
+
+    /// Returns every allocated backend slot for one backend user.
+    pub(crate) fn backend_connections_for_user(&self, user: &str) -> usize {
+        self.shared.backend_capacity.user_connections(user)
+    }
+
+    /// Adds a pool to the weak catalog used to evict idle servers across pools.
+    pub(crate) fn register_pool(&self, pool: Weak<Pool>) {
+        let mut pools = self
+            .shared
+            .pools
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        pools.retain(|entry| entry.strong_count() != 0);
+        pools.push(pool);
+    }
+
+    /// Evicts the oldest idle backend in a logical database, if one exists.
+    pub(crate) fn evict_oldest_idle_for_database(&self, database: &str) -> Option<Duration> {
+        self.evict_oldest_idle(Some(database), None, None)
+    }
+
+    /// Evicts the oldest idle backend in a logical database except from one pool.
+    pub(crate) fn evict_oldest_idle_for_database_excluding(
+        &self,
+        database: &str,
+        pool_id: u64,
+    ) -> Option<Duration> {
+        self.evict_oldest_idle(Some(database), None, Some(pool_id))
+    }
+
+    /// Evicts the oldest idle backend for a backend user, if one exists.
+    pub(crate) fn evict_oldest_idle_for_user(&self, user: &str) -> Option<Duration> {
+        self.evict_oldest_idle(None, Some(user), None)
+    }
+
+    /// Evicts the oldest idle backend for a backend user except from one pool.
+    pub(crate) fn evict_oldest_idle_for_user_excluding(
+        &self,
+        user: &str,
+        pool_id: u64,
+    ) -> Option<Duration> {
+        self.evict_oldest_idle(None, Some(user), Some(pool_id))
+    }
+
+    fn evict_oldest_idle(
+        &self,
+        database: Option<&str>,
+        user: Option<&str>,
+        excluded_pool: Option<u64>,
+    ) -> Option<Duration> {
+        let pools = {
+            let mut catalog = self
+                .shared
+                .pools
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            catalog.retain(|pool| pool.strong_count() != 0);
+            catalog.iter().filter_map(Weak::upgrade).collect::<Vec<_>>()
+        };
+        let candidate = pools
+            .into_iter()
+            .filter_map(|pool| {
+                if excluded_pool.is_some_and(|id| pool.capacity_id() == id) {
+                    return None;
                 }
-                Err(observed) => current = observed,
-            }
+                pool.oldest_idle_for(database, user)
+                    .map(|time| (time, pool))
+            })
+            .min_by_key(|(time, _)| *time);
+        candidate.and_then(|(time, pool)| pool.evict_oldest_idle_at(time))
+    }
+
+    /// Reserves one process-wide client slot until the returned guard drops.
+    #[cfg(test)]
+    pub fn try_admit_client(&self, max: usize) -> Option<ClientAdmission> {
+        let mut admission = self.admit_pending_client();
+        if !self.try_promote_client(&mut admission, max) {
+            return None;
         }
+        Some(admission)
+    }
+
+    /// Counts an accepted frontend before it sends a startup packet.
+    pub fn admit_pending_client(&self) -> ClientAdmission {
+        self.shared.admission_counts().total += 1;
+        ClientAdmission {
+            shared: Arc::clone(&self.shared),
+            counted: true,
+            database: None,
+            user: None,
+        }
+    }
+
+    /// Applies max_client_conn to a startup packet after the socket has already
+    /// entered the process-wide active count. Other accepted sockets, including
+    /// silent pre-startup sockets, consume capacity.
+    pub fn try_promote_client(&self, admission: &mut ClientAdmission, max: usize) -> bool {
+        debug_assert!(admission.counted);
+        let mut counts = self.shared.admission_counts();
+        if counts.total > max {
+            counts.total -= 1;
+            admission.counted = false;
+            return false;
+        }
+        true
+    }
+
+    /// Adds database and login-user reservations to a global admission.
+    /// Both limits are checked under one lock so concurrent logins cannot exceed
+    /// either cap.
+    pub fn try_admit_scoped_client(
+        &self,
+        admission: &mut ClientAdmission,
+        database: &str,
+        max_database: usize,
+        login_user: &str,
+        max_user: usize,
+    ) -> Result<(), ClientLimitExceeded> {
+        debug_assert!(admission.counted);
+        debug_assert!(admission.database.is_none() && admission.user.is_none());
+        let mut counts = self.shared.admission_counts();
+        if max_database != 0
+            && counts.databases.get(database).copied().unwrap_or_default() >= max_database
+        {
+            return Err(ClientLimitExceeded::Database);
+        }
+        if max_user != 0 && counts.users.get(login_user).copied().unwrap_or_default() >= max_user {
+            return Err(ClientLimitExceeded::User);
+        }
+        *counts.databases.entry(database.to_owned()).or_default() += 1;
+        *counts.users.entry(login_user.to_owned()).or_default() += 1;
+        admission.database = Some(database.to_owned());
+        admission.user = Some(login_user.to_owned());
+        Ok(())
+    }
+
+    /// Counts an admin-console login in SHOW DATABASES and SHOW USERS, while
+    /// allowing it to exceed either scoped client cap.
+    pub fn admit_scoped_admin_client(
+        &self,
+        admission: &mut ClientAdmission,
+        database: &str,
+        login_user: &str,
+    ) {
+        debug_assert!(admission.counted);
+        debug_assert!(admission.database.is_none() && admission.user.is_none());
+        let mut counts = self.shared.admission_counts();
+        *counts.databases.entry(database.to_owned()).or_default() += 1;
+        *counts.users.entry(login_user.to_owned()).or_default() += 1;
+        admission.database = Some(database.to_owned());
+        admission.user = Some(login_user.to_owned());
+    }
+
+    fn client_admission_counts(&self) -> ClientAdmissionCounts {
+        self.shared.admission_counts().clone()
+    }
+
+    /// Returns whether a registered frontend currently uses a database.
+    pub fn has_clients_for_database(&self, database: &str) -> bool {
+        self.shared
+            .registry()
+            .clients
+            .values()
+            .any(|client| client.info.database == database)
+    }
+
+    /// Returns whether a backend connection currently belongs to a database.
+    pub fn has_servers_for_database(&self, database: &str) -> bool {
+        self.shared
+            .registry()
+            .servers
+            .values()
+            .any(|server| server.info.database == database)
+    }
+
+    /// Returns whether a registered frontend currently uses a database/user pool.
+    pub fn has_clients_for_pool(&self, database: &str, backend_user: &str) -> bool {
+        self.shared
+            .registry()
+            .clients
+            .values()
+            .any(|client| client.info.database == database && client.info.pool_user == backend_user)
+    }
+
+    /// Returns whether an established backend belongs to a database/user pool.
+    pub fn has_connected_servers_for_pool(&self, database: &str, backend_user: &str) -> bool {
+        self.shared.registry().servers.values().any(|server| {
+            server.info.database == database
+                && server.info.user == backend_user
+                && matches!(server.state, ServerState::Idle | ServerState::Active)
+        })
     }
 
     /// Adds a frontend cancellation key only when it is not already in use.
@@ -294,7 +481,9 @@ impl Control {
         {
             let mut registry = self.shared.registry();
             if login_complete {
-                registry.stats_for(&info.database).client_logins += 1;
+                registry
+                    .stats_for(&info.database, &info.pool_user)
+                    .client_logins += 1;
             }
             registry.clients.insert(
                 id,
@@ -341,48 +530,79 @@ impl Control {
     }
 
     /// Records a server assignment and the time the client waited for it.
-    pub fn record_assignment(&self, database: &str, waited: Duration) {
+    pub fn record_assignment(&self, database: &str, user: &str, waited: Duration) {
         let mut registry = self.shared.registry();
-        let stats = registry.stats_for(database);
+        let stats = registry.stats_for(database, user);
         stats.server_assignments += 1;
         stats.wait_micros += micros(waited);
     }
 
     /// Records one completed transaction.
-    pub fn record_transaction(&self, database: &str, duration: Duration) {
+    pub fn record_transaction(&self, database: &str, user: &str, duration: Duration) {
         let mut registry = self.shared.registry();
-        let stats = registry.stats_for(database);
+        let stats = registry.stats_for(database, user);
         stats.transactions += 1;
         stats.transaction_micros += micros(duration);
     }
 
     /// Records one query. Use this for each simple or extended-protocol execution.
-    pub fn record_query(&self, database: &str, duration: Duration) {
+    pub fn record_query(&self, database: &str, user: &str, duration: Duration) {
         let mut registry = self.shared.registry();
-        let stats = registry.stats_for(database);
+        let stats = registry.stats_for(database, user);
         stats.queries += 1;
         stats.query_micros += micros(duration);
     }
 
     /// Records bytes received from clients.
-    pub fn record_client_bytes(&self, database: &str, bytes: u64) {
-        self.shared.registry().stats_for(database).client_bytes += bytes;
+    pub fn record_client_bytes(&self, database: &str, user: &str, bytes: u64) {
+        self.shared
+            .registry()
+            .stats_for(database, user)
+            .client_bytes += bytes;
     }
 
     /// Records bytes sent to servers.
-    pub fn record_server_bytes(&self, database: &str, bytes: u64) {
-        self.shared.registry().stats_for(database).server_bytes += bytes;
+    pub fn record_server_bytes(&self, database: &str, user: &str, bytes: u64) {
+        self.shared
+            .registry()
+            .stats_for(database, user)
+            .server_bytes += bytes;
     }
 
     /// Records one prepared-statement event: a client Parse, a server Parse, or a Bind.
-    pub fn record_prepared(&self, database: &str, event: PreparedEvent) {
+    pub fn record_prepared(&self, database: &str, user: &str, event: PreparedEvent) {
         let mut registry = self.shared.registry();
-        let stats = registry.stats_for(database);
+        let stats = registry.stats_for(database, user);
         match event {
             PreparedEvent::ClientParse => stats.client_parses += 1,
             PreparedEvent::ServerParse => stats.server_parses += 1,
             PreparedEvent::Bind => stats.binds += 1,
         }
+    }
+
+    /// Forgets totals owned by one database/user pool after the pool retires.
+    pub fn forget_pool_stats(&self, database: &str, user: &str) {
+        self.shared
+            .registry()
+            .stats
+            .remove(&(database.to_owned(), user.to_owned()));
+    }
+
+    /// Forgets every user pool's totals when an auto-database is removed.
+    pub fn forget_database_stats(&self, database: &str) {
+        self.shared
+            .registry()
+            .stats
+            .retain(|(name, _), _| name != database);
+    }
+
+    /// Forgets the administrative state of an auto-database that no longer exists.
+    pub fn forget_auto_database(&self, database: &str) {
+        self.forget_database_stats(database);
+        self.modify_gate(|gate| {
+            gate.disabled.remove(database);
+            gate.paused.remove(database);
+        });
     }
 
     /// Waits while the database is paused. Call this before each checkout.
@@ -496,6 +716,11 @@ impl Control {
     /// Returns whether the database refuses new client logins.
     pub fn database_disabled(&self, database: &str) -> bool {
         self.gate().disabled.contains(database)
+    }
+
+    /// Returns whether the whole pool or this database is paused.
+    pub fn database_paused(&self, database: &str) -> bool {
+        self.gate().is_paused(database)
     }
 
     /// Sends a close request to one registered client by its SHOW CLIENTS id.
@@ -777,9 +1002,9 @@ impl Control {
             }
         };
         let mut table = Table::new(STATS_COLUMNS);
-        for (database, stats) in &registry.stats {
+        for (database, stats) in registry.stats_by_database() {
             table.push(vec![
-                database.clone(),
+                database,
                 stats.server_assignments.to_string(),
                 stats.transactions.to_string(),
                 stats.queries.to_string(),
@@ -812,9 +1037,9 @@ impl Control {
     fn stats_totals_table(&self) -> Table {
         let registry = self.shared.registry();
         let mut table = Table::new(STATS_TOTALS_COLUMNS);
-        for (database, stats) in &registry.stats {
+        for (database, stats) in registry.stats_by_database() {
             table.push(vec![
-                database.clone(),
+                database,
                 stats.server_assignments.to_string(),
                 stats.transactions.to_string(),
                 stats.queries.to_string(),
@@ -879,7 +1104,7 @@ impl ClientSlot {
     /// Repeated calls do not change the login count.
     pub fn mark_login_complete(&self) {
         let mut registry = self.shared.registry();
-        let database = {
+        let (database, user) = {
             let Some(client) = registry.clients.get_mut(&self.id) else {
                 return;
             };
@@ -888,9 +1113,9 @@ impl ClientSlot {
             }
             client.login_complete = true;
             client.set_state(ClientState::Idle);
-            client.info.database.clone()
+            (client.info.database.clone(), client.info.pool_user.clone())
         };
-        registry.stats_for(&database).client_logins += 1;
+        registry.stats_for(&database, &user).client_logins += 1;
     }
 
     pub fn set_prepared_statements(&self, count: usize) {
@@ -968,6 +1193,7 @@ impl Drop for ServerSlot {
 #[derive(Clone, Debug)]
 pub struct ClientInfo {
     pub user: String,
+    pub pool_user: String,
     pub database: String,
     pub remote_addr: String,
     pub remote_port: u16,
@@ -1046,23 +1272,61 @@ pub enum ShutdownMode {
 
 struct Shared {
     registry: Mutex<Registry>,
+    admission_counts: Mutex<ClientAdmissionCounts>,
     cancel_keys: Mutex<HashMap<CancelKey, Arc<CancelBinding>>>,
+    backend_capacity: BackendCapacity,
+    pools: Mutex<Vec<Weak<Pool>>>,
     gate: watch::Sender<Gate>,
     changed: Notify,
     started: Instant,
     client_ids: AtomicU64,
     server_ids: AtomicU64,
-    admitted_clients: std::sync::atomic::AtomicUsize,
 }
 
-/// Holds one process-wide client admission slot.
+/// Holds a process-wide and optional database/user client admission.
 pub struct ClientAdmission {
     shared: Arc<Shared>,
+    counted: bool,
+    database: Option<String>,
+    user: Option<String>,
 }
 
 impl Drop for ClientAdmission {
     fn drop(&mut self) {
-        self.shared.admitted_clients.fetch_sub(1, Ordering::AcqRel);
+        let mut counts = self.shared.admission_counts();
+        if self.counted {
+            counts.total -= 1;
+        }
+        if let Some(database) = &self.database {
+            decrement(&mut counts.databases, database);
+        }
+        if let Some(user) = &self.user {
+            decrement(&mut counts.users, user);
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ClientLimitExceeded {
+    Database,
+    User,
+}
+
+#[derive(Clone, Debug, Default)]
+struct ClientAdmissionCounts {
+    total: usize,
+    databases: HashMap<String, usize>,
+    users: HashMap<String, usize>,
+}
+
+fn decrement(counts: &mut HashMap<String, usize>, key: &str) {
+    let Some(count) = counts.get_mut(key) else {
+        debug_assert!(false, "client admission counter is missing");
+        return;
+    };
+    *count -= 1;
+    if *count == 0 {
+        counts.remove(key);
     }
 }
 
@@ -1070,18 +1334,37 @@ impl Shared {
     fn registry(&self) -> MutexGuard<'_, Registry> {
         self.registry.lock().unwrap_or_else(PoisonError::into_inner)
     }
+
+    fn admission_counts(&self) -> MutexGuard<'_, ClientAdmissionCounts> {
+        self.admission_counts
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
 }
 
 #[derive(Default)]
 struct Registry {
     clients: BTreeMap<u64, ClientEntry>,
     servers: BTreeMap<u64, ServerEntry>,
-    stats: BTreeMap<String, Totals>,
+    stats: BTreeMap<(String, String), Totals>,
 }
 
 impl Registry {
-    fn stats_for(&mut self, database: &str) -> &mut Totals {
-        self.stats.entry(database.to_owned()).or_default()
+    fn stats_for(&mut self, database: &str, user: &str) -> &mut Totals {
+        self.stats
+            .entry((database.to_owned(), user.to_owned()))
+            .or_default()
+    }
+
+    fn stats_by_database(&self) -> BTreeMap<String, Totals> {
+        let mut totals = BTreeMap::new();
+        for ((database, _), pool_stats) in &self.stats {
+            totals
+                .entry(database.clone())
+                .or_insert_with(Totals::default)
+                .merge(*pool_stats);
+        }
+        totals
     }
 }
 
@@ -1141,6 +1424,23 @@ struct Totals {
     server_parses: u64,
     binds: u64,
     client_logins: u64,
+}
+
+impl Totals {
+    fn merge(&mut self, other: Self) {
+        self.server_assignments += other.server_assignments;
+        self.transactions += other.transactions;
+        self.transaction_micros += other.transaction_micros;
+        self.queries += other.queries;
+        self.query_micros += other.query_micros;
+        self.client_bytes += other.client_bytes;
+        self.server_bytes += other.server_bytes;
+        self.wait_micros += other.wait_micros;
+        self.client_parses += other.client_parses;
+        self.server_parses += other.server_parses;
+        self.binds += other.binds;
+        self.client_logins += other.client_logins;
+    }
 }
 
 #[derive(Clone, Debug, Default)]
@@ -1233,7 +1533,14 @@ pub async fn serve_admin(
     let (reader, mut writer) = split(socket);
     let mut reader = FrameReader::new(reader);
 
-    if !is_admin(&rt, &login, local_peer) {
+    let admin = is_admin(&rt, &login, local_peer);
+    if !admin
+        && !rt
+            .config
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .user_list_contains("stats_users", &login.user)
+    {
         writer
             .write_all(&protocol::error_response(
                 "28000",
@@ -1264,6 +1571,7 @@ pub async fn serve_admin(
     // because no server is ever assigned to them.
     let mut admin_slot = rt.control.register_client(ClientInfo {
         user: login.user.clone(),
+        pool_user: login.user.clone(),
         database: login.database.clone(),
         remote_addr: String::new(),
         remote_port: 0,
@@ -1288,7 +1596,10 @@ pub async fn serve_admin(
             b'Q' => {
                 let query = query_text(protocol::frame_body(&frame))?;
                 let reply = match parse_command(query) {
-                    Ok(command) => run_command(&rt, command, admin_slot.id()).await,
+                    Ok(command) if admin || matches!(command, Command::Show(_)) => {
+                        run_command(&rt, command, admin_slot.id()).await
+                    }
+                    Ok(_) => Err(CommandError::new("admin access needed")),
                     Err(error) => Err(error),
                 };
                 let mut bytes = match reply {
@@ -1332,15 +1643,12 @@ pub async fn serve_admin(
 
 /// Admin rights follow upstream. The Unix peer must match this process's UID and
 /// log in as `pgbouncer`, or the user must be listed in `admin_users`.
-fn is_admin(rt: &Runtime, login: &Login, local_peer: Option<u32>) -> bool {
+pub(crate) fn is_admin(rt: &Runtime, login: &Login, local_peer: Option<u32>) -> bool {
     if local_peer == Some(getuid()) && login.user == ADMIN_USER {
         return true;
     }
     let config = rt.config.read().unwrap_or_else(PoisonError::into_inner);
-    config
-        .options
-        .get("admin_users")
-        .is_some_and(|users| users.split(',').any(|user| user.trim() == login.user))
+    config.user_list_contains("admin_users", &login.user)
 }
 
 fn query_text(body: &[u8]) -> io::Result<&str> {
@@ -1510,6 +1818,7 @@ fn show(rt: &Runtime, item: &str) -> Result<Vec<u8>, CommandError> {
         }
         "config" => config_table(rt),
         "databases" => database_table(rt)?,
+        "users" => user_table(rt)?,
         "pools" => pool_table(rt)?,
         "clients" => rt.control.client_table(),
         "servers" => rt.control.server_table(),
@@ -1545,34 +1854,168 @@ fn config_table(rt: &Runtime) -> Table {
 fn database_table(rt: &Runtime) -> io::Result<Table> {
     let config = rt.config.read().unwrap_or_else(PoisonError::into_inner);
     let gate = rt.control.shared.gate.borrow().clone();
-    let registry = rt.control.shared.registry();
-    let mut connections: HashMap<&str, (usize, usize)> = HashMap::new();
-    for entry in registry.servers.values() {
-        connections.entry(&entry.info.database).or_default().0 += 1;
-    }
-    for entry in registry.clients.values() {
-        connections.entry(&entry.info.database).or_default().1 += 1;
-    }
-    let mut databases: Vec<_> = config.databases.iter().collect();
-    databases.sort_unstable_by_key(|(name, _)| *name);
+    let mut databases: BTreeSet<String> = config
+        .databases
+        .keys()
+        .filter(|name| name.as_str() != "*")
+        .cloned()
+        .collect();
+    databases.extend(rt.registry.auto_database_names());
+    databases.remove(ADMIN_DATABASE);
+    let admissions = rt.control.client_admission_counts();
     let mut table = Table::new(DATABASE_COLUMNS);
-    for (name, settings) in databases {
-        let route = config.route(name, "")?;
-        let (servers, clients) = connections.get(name.as_str()).copied().unwrap_or_default();
+    let (admin_max_client_connections, _) = config.client_limits(ADMIN_DATABASE, "")?;
+    let admin_current_client_connections = admissions
+        .databases
+        .get(ADMIN_DATABASE)
+        .copied()
+        .unwrap_or_default();
+    let global_server_lifetime = crate::txn_config::duration_option(
+        &config.options,
+        "server_lifetime",
+        Duration::from_secs(3600),
+    )?
+    .as_secs();
+    table.push_nullable(vec![
+        Some(ADMIN_DATABASE.to_owned()),
+        None,
+        Some(config.listen_port()?.to_string()),
+        Some(ADMIN_DATABASE.to_owned()),
+        Some(ADMIN_USER.to_owned()),
+        Some("2".to_owned()),
+        Some(config.effective_cap(None, "min_pool_size")?.to_string()),
+        Some(config.effective_cap(None, "reserve_pool_size")?.to_string()),
+        Some(global_server_lifetime.to_string()),
+        Some("statement".to_owned()),
+        None,
+        Some(
+            config
+                .effective_cap(None, "max_db_connections")?
+                .to_string(),
+        ),
+        Some("0".to_owned()),
+        Some(admin_max_client_connections.to_string()),
+        Some(admin_current_client_connections.to_string()),
+        Some("0".to_owned()),
+        Some("0".to_owned()),
+        None,
+    ]);
+    for name in databases {
+        let route = config.route(&name, "")?;
+        let settings = config
+            .databases
+            .get(&name)
+            .or_else(|| config.databases.get("*"));
+        let (max_clients, _) = config.client_limits(&name, "")?;
+        let configured_server_lifetime = crate::txn_config::duration_option(
+            &route.options,
+            "server_lifetime",
+            Duration::from_secs(3600),
+        )?;
+        let server_lifetime = if configured_server_lifetime.is_zero() {
+            global_server_lifetime
+        } else {
+            configured_server_lifetime.as_secs()
+        };
+        let servers = rt.control.backend_connections_for_database(&name);
+        let clients = admissions.databases.get(&name).copied().unwrap_or_default();
         table.push_nullable(vec![
             Some(name.clone()),
             Some(route.host.clone()),
             Some(route.port.to_string()),
             Some(route.database.clone()),
-            settings.get("user").cloned(),
+            settings.and_then(|settings| settings.get("user")).cloned(),
             Some(route.pool_size.to_string()),
+            Some(route.limits.min_pool_size.to_string()),
+            Some(route.limits.reserve_pool_size.to_string()),
+            Some(server_lifetime.to_string()),
             Some(route.pool_mode().to_owned()),
             load_balance_column(&route),
+            Some(route.limits.max_db_connections.to_string()),
             Some(servers.to_string()),
+            Some(max_clients.to_string()),
             Some(clients.to_string()),
-            Some(u8::from(gate.is_paused(name)).to_string()),
-            Some(u8::from(gate.disabled.contains(name)).to_string()),
+            Some(u8::from(gate.is_paused(&name)).to_string()),
+            Some(u8::from(gate.disabled.contains(&name)).to_string()),
             route.options.get("target_session_attrs").cloned(),
+        ]);
+    }
+    Ok(table)
+}
+
+fn user_table(rt: &Runtime) -> io::Result<Table> {
+    let config = rt.config.read().unwrap_or_else(PoisonError::into_inner);
+    let admissions = rt.control.client_admission_counts();
+    let pool_users = rt
+        .registry
+        .keys()
+        .into_iter()
+        .map(|(_, user)| user)
+        .collect::<Vec<_>>();
+    let registry = rt.control.shared.registry();
+    let mut users: BTreeSet<String> = config.users.keys().cloned().collect();
+    users.insert(ADMIN_USER.to_owned());
+    users.extend(pool_users);
+    users.extend(admissions.users.keys().cloned());
+    users.extend(
+        config
+            .databases
+            .values()
+            .filter_map(|settings| settings.get("user").cloned()),
+    );
+    for setting in ["admin_users", "stats_users"] {
+        if let Some(value) = config.options.get(setting) {
+            users.extend(
+                value
+                    .split(',')
+                    .map(str::trim)
+                    .filter(|user| !user.is_empty())
+                    .map(str::to_owned),
+            );
+        }
+    }
+    for client in registry.clients.values() {
+        users.insert(client.info.user.clone());
+    }
+    for server in registry.servers.values() {
+        users.insert(server.info.user.clone());
+    }
+    drop(registry);
+
+    let mut table = Table::new(USER_COLUMNS);
+    for user in users {
+        let settings = config.users.get(&user);
+        let max_user_connections =
+            config.effective_cap(config.users.get(&user), "max_user_connections")?;
+        let (_, max_user_client_connections) = config.client_limits("", &user)?;
+        table.push_nullable(vec![
+            Some(user.clone()),
+            Some(
+                settings
+                    .and_then(|settings| settings.get("pool_size"))
+                    .cloned()
+                    .unwrap_or_default(),
+            ),
+            Some(
+                settings
+                    .and_then(|settings| settings.get("reserve_pool_size"))
+                    .cloned()
+                    .unwrap_or_default(),
+            ),
+            settings
+                .and_then(|settings| settings.get("pool_mode"))
+                .cloned(),
+            Some(max_user_connections.to_string()),
+            Some(rt.control.backend_connections_for_user(&user).to_string()),
+            Some(max_user_client_connections.to_string()),
+            Some(
+                admissions
+                    .users
+                    .get(&user)
+                    .copied()
+                    .unwrap_or_default()
+                    .to_string(),
+            ),
         ]);
     }
     Ok(table)
@@ -1607,11 +2050,7 @@ fn pool_table(rt: &Runtime) -> io::Result<Table> {
     let registry = rt.control.shared.registry();
     for client in registry.clients.values() {
         let db = &client.info.database;
-        let user = config
-            .databases
-            .get(db)
-            .and_then(|settings| settings.get("user"))
-            .unwrap_or(&client.info.user);
+        let user = &client.info.pool_user;
         if let Some(counts) = pools.get_mut(&(db.clone(), user.clone())) {
             if let Some(since) = client.waiting_since {
                 counts.waiting += 1;
@@ -1657,18 +2096,31 @@ fn pool_table(rt: &Runtime) -> io::Result<Table> {
 /// together. Reconcile pools after a change so later checkouts use the new
 /// effective settings.
 fn set_setting(rt: &Runtime, key: &str, value: &str) -> Result<(), CommandError> {
-    let Some((name, check)) = SETTINGS.iter().find(|(name, _)| *name == key) else {
-        return Err(CommandError::new(format!("unsupported setting: {key}")));
+    let name = key;
+    if crate::txn_config::NO_RELOAD_SETTINGS.contains(&name) {
+        return Err(CommandError::new(format!("{name} requires a restart")));
+    }
+    let value = if let Some(result) = crate::txn_config::normalize_limit_setting(name, value) {
+        result.map_err(|error| CommandError::new(error.to_string()))?
+    } else {
+        let Some((_, check)) = SETTINGS.iter().find(|(name, _)| *name == key) else {
+            return Err(CommandError::new(format!("unsupported setting: {key}")));
+        };
+        check(value).map_err(CommandError::new)?
     };
-    let value = check(value).map_err(CommandError::new)?;
     let mut config = rt.config.write().unwrap_or_else(PoisonError::into_inner);
+    if name == "auth_type" {
+        config
+            .validate_auth_method(Some(&value))
+            .map_err(|error| CommandError::new(error.to_string()))?;
+    }
     let value = if is_server_tls_path(name) {
         resolve_set_path(&config.config_path, &value)?
     } else {
         value
     };
     let mut options = config.options.clone();
-    options.insert((*name).to_owned(), value);
+    options.insert(name.to_owned(), value);
     let server_tls = if is_server_tls_setting(name) {
         crate::txn_tls::ServerTlsConfig::load(&options)
             .map_err(|error| CommandError::new(format!("invalid {name}: {error}")))?
@@ -1678,6 +2130,9 @@ fn set_setting(rt: &Runtime, key: &str, value: &str) -> Result<(), CommandError>
     config.options = options;
     config.server_tls = server_tls;
     drop(config);
+    if name == "tcp_defer_accept" {
+        rt.apply_tcp_listener_options();
+    }
     rt.reconcile_pools();
     Ok(())
 }
@@ -1728,19 +2183,25 @@ fn reload(rt: &Runtime) -> Result<(), CommandError> {
     })
 }
 
-/// Accepts only databases named in the config, and never the admin database.
+/// Accepts configured or realized wildcard databases, but never the admin database.
 fn check_database(rt: &Runtime, verb: &str, database: &str) -> Result<(), CommandError> {
     if database == ADMIN_DATABASE {
         return Err(CommandError::new(format!(
             "cannot {verb} admin db: {database}"
         )));
     }
-    let known = rt
+    let configured = rt
         .config
         .read()
         .unwrap_or_else(PoisonError::into_inner)
         .databases
         .contains_key(database);
+    let realized_auto = rt
+        .registry
+        .auto_database_names()
+        .iter()
+        .any(|name| name == database);
+    let known = configured || realized_auto;
     if known {
         Ok(())
     } else {
@@ -1761,29 +2222,6 @@ fn check_count(value: &str) -> Result<String, String> {
         .parse::<u32>()
         .map(|count| count.to_string())
         .map_err(|_| format!("{value} is not a non-negative integer"))
-}
-
-fn check_positive(value: &str) -> Result<String, String> {
-    match check_count(value)?.as_str() {
-        "0" => Err("value must be positive".to_owned()),
-        count => Ok(count.to_owned()),
-    }
-}
-
-fn check_seconds(value: &str) -> Result<String, String> {
-    let seconds = value
-        .parse::<f64>()
-        .map_err(|_| format!("{value} is not a non-negative number of seconds"))?;
-    if !seconds.is_finite() || seconds < 0.0 {
-        return Err(format!("{value} is not a non-negative number of seconds"));
-    }
-    std::time::Duration::try_from_secs_f64(seconds)
-        .map_err(|_| format!("{value} is outside the supported duration range"))?;
-    Ok(if seconds == 0.0 {
-        "0".to_owned()
-    } else {
-        seconds.to_string()
-    })
 }
 
 fn check_boolean(value: &str) -> Result<String, String> {
@@ -2149,6 +2587,7 @@ mod tests {
     fn client_info(database: &str) -> ClientInfo {
         ClientInfo {
             user: "alice".to_owned(),
+            pool_user: "alice".to_owned(),
             database: database.to_owned(),
             remote_addr: "127.0.0.1".to_owned(),
             remote_port: 5000,
@@ -2269,11 +2708,6 @@ mod tests {
         assert!(check_pool_mode("session").is_err());
         assert_eq!(check_count("0").unwrap(), "0");
         assert!(check_count("-1").is_err());
-        assert!(check_positive("0").is_err());
-        assert_eq!(check_positive("5").unwrap(), "5");
-        assert_eq!(check_seconds("0.125").unwrap(), "0.125");
-        assert!(check_seconds("NaN").is_err());
-        assert!(check_seconds("-1").is_err());
         assert_eq!(check_boolean("yes").unwrap(), "1");
         assert_eq!(check_boolean("OFF").unwrap(), "0");
         assert_eq!(
@@ -2379,15 +2813,15 @@ mod tests {
     fn stats_totals_track_recorded_events() {
         let control = Control::new();
         let _client = control.register_client(client_info("p3x"));
-        control.record_assignment("p3x", Duration::from_micros(250));
-        control.record_transaction("p3x", Duration::from_micros(100));
-        control.record_query("p3x", Duration::from_micros(40));
-        control.record_prepared("p3x", PreparedEvent::ClientParse);
-        control.record_prepared("p3x", PreparedEvent::Bind);
-        control.record_prepared("p3x", PreparedEvent::Bind);
+        control.record_assignment("p3x", "alice", Duration::from_micros(250));
+        control.record_transaction("p3x", "alice", Duration::from_micros(100));
+        control.record_query("p3x", "alice", Duration::from_micros(40));
+        control.record_prepared("p3x", "alice", PreparedEvent::ClientParse);
+        control.record_prepared("p3x", "alice", PreparedEvent::Bind);
+        control.record_prepared("p3x", "alice", PreparedEvent::Bind);
 
         let registry = control.shared.registry();
-        let stats = &registry.stats["p3x"];
+        let stats = &registry.stats[&(String::from("p3x"), String::from("alice"))];
         assert_eq!(stats.client_logins, 1);
         assert_eq!(stats.server_assignments, 1);
         assert_eq!(stats.wait_micros, 250);
@@ -2396,6 +2830,34 @@ mod tests {
         assert_eq!(stats.client_parses, 1);
         assert_eq!(stats.server_parses, 0);
         assert_eq!(stats.binds, 2);
+    }
+
+    #[test]
+    fn stats_totals_sum_live_pool_contributions_and_forget_one_pool() {
+        let control = Control::new();
+        control.record_query("app", "alice", Duration::from_micros(40));
+        control.record_query("app", "bob", Duration::from_micros(60));
+
+        let totals = control.stats_totals_table();
+        assert_eq!(totals.rows[0][3].as_deref(), Some("2"));
+
+        control.forget_pool_stats("app", "alice");
+
+        let totals = control.stats_totals_table();
+        assert_eq!(totals.rows[0][3].as_deref(), Some("1"));
+    }
+
+    #[test]
+    fn client_disconnect_does_not_forget_pool_statistics() {
+        let control = Control::new();
+        let client = control.register_client(client_info("app"));
+        drop(client);
+
+        let registry = control.shared.registry();
+        assert_eq!(
+            registry.stats[&(String::from("app"), String::from("alice"))].client_logins,
+            1
+        );
     }
 
     #[test]
@@ -2427,14 +2889,23 @@ mod tests {
             control.shared.registry().clients[&client.id()].state,
             ClientState::Waiting
         );
-        assert!(!control.shared.registry().stats.contains_key("p0"));
+        assert!(
+            !control
+                .shared
+                .registry()
+                .stats
+                .contains_key(&(String::from("p0"), String::from("alice")))
+        );
 
         client.mark_login_complete();
         client.mark_login_complete();
 
         let registry = control.shared.registry();
         assert_eq!(registry.clients[&client.id()].state, ClientState::Idle);
-        assert_eq!(registry.stats["p0"].client_logins, 1);
+        assert_eq!(
+            registry.stats[&(String::from("p0"), String::from("alice"))].client_logins,
+            1
+        );
     }
 
     #[tokio::test]
@@ -2451,7 +2922,11 @@ mod tests {
 
         let registry = control.shared.registry();
         assert!(!registry.clients.contains_key(&id));
-        assert!(!registry.stats.contains_key("p0"));
+        assert!(
+            !registry
+                .stats
+                .contains_key(&(String::from("p0"), String::from("alice")))
+        );
     }
 
     #[tokio::test]

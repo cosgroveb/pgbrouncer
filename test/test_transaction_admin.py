@@ -1,5 +1,6 @@
 from concurrent.futures import ThreadPoolExecutor, TimeoutError
 
+import psycopg
 import pytest
 from psycopg.rows import dict_row
 
@@ -77,3 +78,24 @@ def test_wait_close_tracks_only_obsolete_servers(transaction_pooler, operation):
                     # Release both transactions even when an assertion fails with WAIT_CLOSE pending.
                     old.close()
                     reports.close()
+
+
+def test_stats_users_can_inspect_but_only_admins_can_change_limits(
+    transaction_pooler, tmp_path
+):
+    auth_file = tmp_path / "console-users.txt"
+    auth_file.write_text('"operator" ""\n"observer" ""\n')
+    settings = {"admin_users": "operator", "auth_file": str(auth_file)}
+    with transaction_pooler(
+        user="operator", settings=settings, wait_ready=False
+    ) as pool:
+        with pool.admin_conn() as admin:
+            admin.execute("SET stats_users = 'other, observer'")
+            with pool.conn(dbname="pgbouncer", user="observer") as stats:
+                assert stats.execute("SHOW DATABASES").fetchall()
+                for command in ("SET max_client_conn=0", "PAUSE", "RELOAD", "SHUTDOWN"):
+                    with pytest.raises(psycopg.Error, match="admin access needed"):
+                        stats.execute(command)
+            admin.execute("SET stats_users = ''")
+            with pytest.raises(psycopg.Error, match="not allowed"):
+                pool.conn(dbname="pgbouncer", user="observer")

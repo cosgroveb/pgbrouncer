@@ -574,8 +574,8 @@ def _ini_value(value: str | int | bool) -> str:
     if isinstance(value, bool):
         return "true" if value else "false"
     rendered = str(value)
-    if any(char.isspace() for char in rendered):
-        return "'" + rendered.replace("'", "\\'") + "'"
+    if "'" in rendered or any(char.isspace() for char in rendered):
+        return "'" + rendered.replace("'", "''") + "'"
     return rendered
 
 
@@ -601,6 +601,7 @@ def _running_pooler(
     backend_database: str | None = None,
     user: str = APP_USER,
     backend_user: str | None = None,
+    force_backend_user: bool = True,
     unix_socket_dir: str | None = None,
     wait_ready: bool = True,
 ) -> Iterator[Pooler]:
@@ -647,13 +648,17 @@ def _running_pooler(
             connect_host = unix_socket_dir
         route_options = {
             key: options.pop(key)
-            for key in ("connect_query", "load_balance_hosts", "target_session_attrs")
+            for key in (
+                "connect_query",
+                "load_balance_hosts",
+                "password",
+                "target_session_attrs",
+            )
             if key in options
         }
-        route = (
-            f"host={backend_hosts} port={backend_ports} "
-            f"dbname={backend_database} user={backend_user}"
-        )
+        route = f"host={backend_hosts} port={backend_ports} dbname={backend_database}"
+        if force_backend_user:
+            route += f" user={backend_user}"
         if route_options:
             route += " " + " ".join(
                 f"{key}={_ini_value(value)}" for key, value in route_options.items()
@@ -761,6 +766,7 @@ def transaction_pooler(postgres: PostgresCluster, tmp_path: Path):
         backend_database: str | None = None,
         user: str = APP_USER,
         backend_user: str | None = None,
+        force_backend_user: bool = True,
         unix_socket_dir: str | None = None,
         wait_ready: bool = True,
         name: str | None = None,
@@ -783,6 +789,7 @@ def transaction_pooler(postgres: PostgresCluster, tmp_path: Path):
             backend_database=backend_database,
             user=user,
             backend_user=backend_user,
+            force_backend_user=force_backend_user,
             unix_socket_dir=unix_socket_dir,
             wait_ready=wait_ready,
         )

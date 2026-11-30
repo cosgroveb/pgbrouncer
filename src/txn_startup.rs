@@ -5,6 +5,7 @@
 //! PostgreSQL connection, completes its startup, and keeps the welcome messages
 //! that the pool replays to each client.
 
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::io;
@@ -20,7 +21,10 @@ use base64::engine::general_purpose::STANDARD as BASE64;
 use bytes::Bytes;
 use hmac::{Hmac, Mac};
 use md5::{Digest as _, Md5};
+use openssl::hash::MessageDigest;
+use openssl::pkcs5;
 use sha2::{Digest as _, Sha256};
+use stringprep::saslprep;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadHalf, WriteHalf};
 use tokio::net::UnixStream;
 #[cfg(test)]
@@ -31,7 +35,9 @@ use crate::protocol::{
 };
 use crate::transaction::BoxStream;
 use crate::txn_cancel::CancelKey;
-use crate::txn_config::{BackendHost, Level, Route, TargetSessionAttrs, TxnConfig, log};
+use crate::txn_config::{
+    AuthHbaMethod, BackendHost, Level, Route, TargetSessionAttrs, TxnConfig, log,
+};
 use crate::txn_params::Tracking;
 
 #[cfg(test)]
@@ -44,11 +50,11 @@ const CANCEL_REQUEST: u32 = 80_877_102;
 
 const ADMIN_DATABASE: &str = "pgbouncer";
 const ADMIN_USER: &str = "pgbouncer";
-const DEFAULT_AUTH_TYPE: &str = "md5";
+pub(crate) const DEFAULT_AUTH_TYPE: &str = "md5";
 const SCRAM_MECHANISM: &str = "SCRAM-SHA-256";
 const SCRAM_PREFIX: &str = "SCRAM-SHA-256$";
 const SCRAM_ITERATIONS: u32 = 4096;
-const MAX_SCRAM_ITERATIONS: u32 = 1_000_000;
+pub(crate) const MAX_SCRAM_ITERATIONS: u32 = 1_000_000;
 
 const AUTH_OK: u32 = 0;
 const AUTH_CLEARTEXT: u32 = 3;
@@ -78,6 +84,19 @@ pub struct Login {
     option_params: HashSet<String>,
     /// SCRAM keys from this login, kept for backend pass-through.
     passthrough: OnceLock<Passthrough>,
+}
+
+impl Login {
+    /// Starts a forced-user backend without inheriting any frontend session state.
+    pub(crate) fn for_route(route: &Route) -> Self {
+        Self {
+            user: route.user.clone(),
+            database: route.name.clone(),
+            params: HashMap::new(),
+            option_params: HashSet::new(),
+            passthrough: OnceLock::new(),
+        }
+    }
 }
 
 /// The first packet on a PostgreSQL connection is either a login or a
@@ -263,7 +282,8 @@ pub fn is_retryable_backend_login_failure(error: &io::Error) -> bool {
         .get_ref()
         .and_then(|inner| inner.downcast_ref::<LoginError>())
         .is_none_or(|login| {
-            login.server_frame.is_none() || login.sqlstate == SQLSTATE_CANNOT_CONNECT_NOW
+            login.sqlstate != SQLSTATE_INVALID_PASSWORD
+                && (login.server_frame.is_none() || login.sqlstate == SQLSTATE_CANNOT_CONNECT_NOW)
         })
 }
 
@@ -581,19 +601,6 @@ fn classify(tracking: &Tracking, name: &str, from_options: bool) -> Classificati
     Classification::Unsupported
 }
 
-/// Splits a comma- or space-separated config value.
-fn word_list(value: Option<&String>) -> Vec<String> {
-    value
-        .map(|value| {
-            value
-                .split(|character: char| character == ',' || character.is_ascii_whitespace())
-                .filter(|word| !word.is_empty())
-                .map(str::to_owned)
-                .collect()
-        })
-        .unwrap_or_default()
-}
-
 /// Loads the tracked/ignored policy, or reports a bad config value to the client.
 fn startup_tracking(config: &TxnConfig) -> io::Result<Tracking> {
     Tracking::from_options(&config.options)
@@ -666,7 +673,9 @@ pub async fn authenticate(
         if local_peer == Some(process_uid()) && login.user == ADMIN_USER {
             return Ok(());
         }
-        if !word_list(config.options.get("admin_users")).contains(&login.user) {
+        if !config.user_list_contains("admin_users", &login.user)
+            && !config.user_list_contains("stats_users", &login.user)
+        {
             return reject(SQLSTATE_INVALID_AUTHORIZATION, "not allowed");
         }
     }
@@ -680,22 +689,26 @@ pub async fn authenticate(
     }
     match auth_type(config)? {
         AuthType::Hba => {
-            if !config.local_trust_allowed(&login.database, &login.user, remote_ip) {
-                let host = remote_ip.map_or_else(|| "local".to_owned(), |ip| ip.to_string());
-                return reject(
-                    SQLSTATE_INVALID_AUTHORIZATION,
-                    format!(
-                        "no pg_hba.conf entry for host \"{host}\", user \"{}\", database \"{}\", no encryption",
-                        login.user, login.database
+            let Some(method) = config.auth_hba_method(&login.database, &login.user, remote_ip)
+            else {
+                return reject(SQLSTATE_PROTOCOL, "no authentication method is found");
+            };
+            match method {
+                AuthHbaMethod::Reject => reject(SQLSTATE_PROTOCOL, "login rejected"),
+                AuthHbaMethod::Trust => match stored {
+                    Some(_) => Ok(()),
+                    None => reject(
+                        SQLSTATE_INVALID_AUTHORIZATION,
+                        "\"trust\" authentication failed",
                     ),
-                );
-            }
-            match stored {
-                Some(_) => Ok(()),
-                None => reject(
-                    SQLSTATE_INVALID_AUTHORIZATION,
-                    "\"trust\" authentication failed",
-                ),
+                },
+                AuthHbaMethod::Md5 if stored.is_some_and(is_scram_secret) => {
+                    scram_auth(stream, login, stored, scram_iterations(config)).await
+                }
+                AuthHbaMethod::Md5 => md5_auth(stream, login, stored).await,
+                AuthHbaMethod::Scram => {
+                    scram_auth(stream, login, stored, scram_iterations(config)).await
+                }
             }
         }
         AuthType::Trust => match stored {
@@ -707,11 +720,20 @@ pub async fn authenticate(
         },
         AuthType::Plain => plain_auth(stream, login, stored).await,
         AuthType::Md5 if stored.is_some_and(is_scram_secret) => {
-            scram_auth(stream, login, stored).await
+            scram_auth(stream, login, stored, scram_iterations(config)).await
         }
         AuthType::Md5 => md5_auth(stream, login, stored).await,
-        AuthType::Scram => scram_auth(stream, login, stored).await,
+        AuthType::Scram => scram_auth(stream, login, stored, scram_iterations(config)).await,
     }
+}
+
+fn scram_iterations(config: &TxnConfig) -> u32 {
+    config
+        .options
+        .get("scram_iterations")
+        .and_then(|value| value.parse::<u32>().ok())
+        .filter(|count| (1..=MAX_SCRAM_ITERATIONS).contains(count))
+        .unwrap_or(SCRAM_ITERATIONS)
 }
 
 /// Returns whether this database requests an auth query that this runtime does
@@ -730,8 +752,10 @@ async fn plain_auth(stream: &mut BoxStream, login: &Login, stored: Option<&str>)
     send(stream, b'R', &AUTH_CLEARTEXT.to_be_bytes()).await?;
     let password = read_password(stream).await?;
     let accepted = match stored {
-        Some(stored) if is_scram_secret(stored) => ScramSecret::parse(stored)
-            .is_some_and(|secret| verify_scram_password(&password, &secret)),
+        Some(stored) if is_scram_secret(stored) => match ScramSecret::parse(stored) {
+            Some(secret) => verify_scram_password(password.clone(), secret).await?,
+            None => false,
+        },
         Some(stored) if is_md5_hash(stored) => ct_eq(
             md5_password(&login.user, &password).as_bytes(),
             stored.as_bytes(),
@@ -767,21 +791,23 @@ fn password_result(accepted: bool) -> io::Result<()> {
 /// ad-hoc secret. A stored SCRAM secret keeps its keys for pass-through. A
 /// missing or unusable entry gets a random secret, so the exchange still
 /// fails the same way for an unknown user.
-async fn scram_auth(stream: &mut BoxStream, login: &Login, stored: Option<&str>) -> io::Result<()> {
+async fn scram_auth(
+    stream: &mut BoxStream,
+    login: &Login,
+    stored: Option<&str>,
+    iterations: u32,
+) -> io::Result<()> {
     let (secret, pass_through_secret) = match stored {
         Some(text) if is_scram_secret(text) => match ScramSecret::parse(text) {
             Some(secret) => (secret, Some(text)),
-            None => (ScramSecret::random()?, None),
+            None => (ScramSecret::random(iterations)?, None),
         },
         Some(text) if !text.is_empty() && !is_md5_hash(text) => (
-            ScramSecret::derive(
-                text.as_bytes(),
-                random_bytes::<16>()?.to_vec(),
-                SCRAM_ITERATIONS,
-            ),
+            derive_scram_secret(text.to_owned(), random_bytes::<16>()?.to_vec(), iterations)
+                .await?,
             None,
         ),
-        _ => (ScramSecret::random()?, None),
+        _ => (ScramSecret::random(iterations)?, None),
     };
 
     let mut mechanisms = SCRAM_MECHANISM.as_bytes().to_vec();
@@ -1060,16 +1086,30 @@ fn decode_key(text: &str) -> io::Result<[u8; 32]> {
     }
 }
 
-fn salted_password(password: &[u8], salt: &[u8], iterations: u32) -> [u8; 32] {
-    let mut first = salt.to_vec();
-    first.extend_from_slice(&1u32.to_be_bytes());
-    let mut block = hmac_sha256(password, &first);
-    let mut result = block;
-    for _ in 1..iterations {
-        block = hmac_sha256(password, &block);
-        result = xor(&result, &block);
-    }
-    result
+fn salted_password(password: &[u8], salt: &[u8], iterations: u32) -> io::Result<[u8; 32]> {
+    let mut salted = [0; 32];
+    pkcs5::pbkdf2_hmac(
+        password,
+        salt,
+        iterations as usize,
+        MessageDigest::sha256(),
+        &mut salted,
+    )
+    .map_err(io::Error::other)?;
+    Ok(salted)
+}
+
+async fn salted_password_async(
+    password: String,
+    salt: Vec<u8>,
+    iterations: u32,
+) -> io::Result<[u8; 32]> {
+    tokio::task::spawn_blocking(move || {
+        let password = scram_password(&password);
+        salted_password(password.as_bytes(), &salt, iterations)
+    })
+    .await
+    .map_err(io::Error::other)?
 }
 
 fn scram_keys(salted: &[u8; 32]) -> ([u8; 32], [u8; 32]) {
@@ -1079,10 +1119,15 @@ fn scram_keys(salted: &[u8; 32]) -> ([u8; 32], [u8; 32]) {
     )
 }
 
-fn verify_scram_password(password: &str, secret: &ScramSecret) -> bool {
-    let salted = salted_password(password.as_bytes(), &secret.salt, secret.iterations);
-    let (client_key, _) = scram_keys(&salted);
-    ct_eq(&sha256(&client_key), &secret.stored_key)
+async fn verify_scram_password(password: String, secret: ScramSecret) -> io::Result<bool> {
+    tokio::task::spawn_blocking(move || {
+        let password = scram_password(&password);
+        let salted = salted_password(password.as_bytes(), &secret.salt, secret.iterations)?;
+        let (client_key, _) = scram_keys(&salted);
+        Ok(ct_eq(&sha256(&client_key), &secret.stored_key))
+    })
+    .await
+    .map_err(io::Error::other)?
 }
 
 /// A parsed SCRAM-SHA-256 secret.
@@ -1095,15 +1140,16 @@ struct ScramSecret {
 
 impl ScramSecret {
     /// Derives a secret from a plaintext password.
-    fn derive(password: &[u8], salt: Vec<u8>, iterations: u32) -> Self {
-        let salted = salted_password(password, &salt, iterations);
+    fn derive(password: &str, salt: Vec<u8>, iterations: u32) -> io::Result<Self> {
+        let password = scram_password(password);
+        let salted = salted_password(password.as_bytes(), &salt, iterations)?;
         let (client_key, server_key) = scram_keys(&salted);
-        Self {
+        Ok(Self {
             iterations,
             salt,
             stored_key: sha256(&client_key),
             server_key,
-        }
+        })
     }
 
     /// Parses `SCRAM-SHA-256$<iterations>:<salt>$<StoredKey>:<ServerKey>`.
@@ -1125,14 +1171,28 @@ impl ScramSecret {
     }
 
     /// A random secret for an unknown user. Its exchange always fails.
-    fn random() -> io::Result<Self> {
+    fn random(iterations: u32) -> io::Result<Self> {
         Ok(Self {
-            iterations: SCRAM_ITERATIONS,
+            iterations,
             salt: random_bytes::<16>()?.to_vec(),
             stored_key: random_bytes()?,
             server_key: random_bytes()?,
         })
     }
+}
+
+async fn derive_scram_secret(
+    password: String,
+    salt: Vec<u8>,
+    iterations: u32,
+) -> io::Result<ScramSecret> {
+    tokio::task::spawn_blocking(move || ScramSecret::derive(&password, salt, iterations))
+        .await
+        .map_err(io::Error::other)?
+}
+
+fn scram_password(password: &str) -> Cow<'_, str> {
+    saslprep(password).unwrap_or(Cow::Borrowed(password))
 }
 
 fn random_bytes<const N: usize>() -> io::Result<[u8; N]> {
@@ -1170,22 +1230,73 @@ struct ScramClient {
     bare: String,
     nonce: String,
     expected: Option<[u8; 32]>,
+    server_final_verified: bool,
+}
+
+fn verify_scram_server_final(state: &mut ScramClient, message: &str) -> io::Result<()> {
+    let Some(expected) = state.expected else {
+        return protocol_error("AuthenticationSASLFinal without SCRAM server response");
+    };
+    let signature = message
+        .strip_prefix("v=")
+        .and_then(|text| BASE64.decode(text).ok());
+    if !signature.is_some_and(|signature| ct_eq(&signature, &expected)) {
+        return reject(
+            SQLSTATE_INVALID_PASSWORD,
+            "server login failed: invalid server signature",
+        );
+    }
+    state.server_final_verified = true;
+    Ok(())
+}
+
+fn require_scram_server_final(state: Option<&ScramClient>) -> io::Result<()> {
+    if state.is_some_and(|state| !state.server_final_verified) {
+        return protocol_error(
+            "AuthenticationOk arrived before the SCRAM server signature was verified",
+        );
+    }
+    Ok(())
 }
 
 /// Opens a PostgreSQL connection and completes its startup.
+#[cfg(test)]
 pub async fn connect(route: &Route, login: &Login, host_index: usize) -> io::Result<BackendSocket> {
+    connect_with_resolution(route, login, host_index, None, &mut false).await
+}
+
+/// Opens the selected backend using a DNS result supplied by the shared cache.
+pub async fn connect_with_addresses(
+    route: &Route,
+    login: &Login,
+    host_index: usize,
+    addresses: io::Result<Vec<SocketAddr>>,
+    connected: &mut bool,
+) -> io::Result<BackendSocket> {
+    connect_with_resolution(route, login, host_index, Some(addresses), connected).await
+}
+
+async fn connect_with_resolution(
+    route: &Route,
+    login: &Login,
+    host_index: usize,
+    addresses: Option<io::Result<Vec<SocketAddr>>>,
+    connected: &mut bool,
+) -> io::Result<BackendSocket> {
     let Some(host) = route.hosts.get(host_index) else {
         return reject(
             SQLSTATE_UNABLE_TO_CONNECT,
             format!("backend host index {host_index} is out of range"),
         );
     };
-    let (stream, endpoint, local_addr) = open_backend(host, route).await.map_err(|error| {
-        login_error(
-            SQLSTATE_UNABLE_TO_CONNECT,
-            format!("connect failed: {error}"),
-        )
-    })?;
+    let (stream, endpoint, local_addr) = open_backend(host, route, addresses, connected)
+        .await
+        .map_err(|error| {
+            login_error(
+                SQLSTATE_UNABLE_TO_CONNECT,
+                format!("connect failed: {error}"),
+            )
+        })?;
 
     let (read_half, mut writer) = tokio::io::split(stream);
     let mut reader = FrameReader::new(read_half);
@@ -1208,19 +1319,27 @@ pub async fn connect(route: &Route, login: &Login, host_index: usize) -> io::Res
 async fn open_backend(
     host: &BackendHost,
     route: &Route,
+    resolved_addresses: Option<io::Result<Vec<SocketAddr>>>,
+    connected: &mut bool,
 ) -> io::Result<(BoxStream, BackendEndpoint, Option<SocketAddr>)> {
     if host.host.starts_with('/') {
         let path = PathBuf::from(format!("{}/.s.PGSQL.{}", host.host, host.port));
         let stream: BoxStream = Box::new(UnixStream::connect(&path).await?);
+        *connected = true;
         return Ok((stream, BackendEndpoint::Unix { path }, None));
     }
 
-    let addresses = tokio::net::lookup_host((host.host.as_str(), host.port))
-        .await
-        .map_err(dns_lookup_failure)?;
+    let addresses = match resolved_addresses {
+        Some(Ok(addresses)) => addresses,
+        Some(Err(error)) => return Err(dns_lookup_failure(error)),
+        None => tokio::net::lookup_host((host.host.as_str(), host.port))
+            .await
+            .map_err(dns_lookup_failure)?
+            .collect(),
+    };
     let mut last_error = None;
     for address in addresses {
-        match crate::txn_tls::connect_tcp(address, &host.host, route).await {
+        match crate::txn_tls::connect_tcp(address, &host.host, route, connected).await {
             Ok((stream, peer_address, local_addr)) => {
                 return Ok((
                     stream,
@@ -1318,6 +1437,7 @@ where
                         if authenticated {
                             return protocol_error("duplicate AuthenticationOk from PostgreSQL");
                         }
+                        require_scram_server_final(scram.as_ref())?;
                         authenticated = true;
                         welcome.push(message);
                     }
@@ -1361,6 +1481,7 @@ where
                             bare,
                             nonce,
                             expected: None,
+                            server_final_verified: false,
                         });
                     }
                     AUTH_SASL_CONTINUE => {
@@ -1373,7 +1494,8 @@ where
                         let (client_key, server_key) = match &state.source {
                             ScramSource::Password(password) => {
                                 let salted =
-                                    salted_password(password.as_bytes(), &salt, iterations);
+                                    salted_password_async(password.clone(), salt, iterations)
+                                        .await?;
                                 scram_keys(&salted)
                             }
                             ScramSource::Keys {
@@ -1393,19 +1515,11 @@ where
                         send(writer, b'p', final_message.as_bytes()).await?;
                     }
                     AUTH_SASL_FINAL => {
-                        let Some(expected) = scram.as_ref().and_then(|state| state.expected) else {
+                        let Some(state) = scram.as_mut() else {
                             return protocol_error("AuthenticationSASLFinal without SASL exchange");
                         };
                         let server_final = utf8(payload, "SCRAM server-final-message")?;
-                        let signature = server_final
-                            .strip_prefix("v=")
-                            .and_then(|text| BASE64.decode(text).ok());
-                        if !signature.is_some_and(|signature| ct_eq(&signature, &expected)) {
-                            return reject(
-                                SQLSTATE_INVALID_PASSWORD,
-                                "server login failed: invalid server signature",
-                            );
-                        }
+                        verify_scram_server_final(state, server_final)?;
                     }
                     other => {
                         return protocol_error(format!(
@@ -1578,7 +1692,7 @@ fn sasl_offers(list: &[u8], mechanism: &str) -> bool {
 }
 
 /// Chooses the proof material for the backend login. A SCRAM secret is used
-/// only through pass-through keys from this same client login.
+/// only through pass-through keys from this client login on an unforced route.
 fn backend_scram_source(route: &Route, login: &Login) -> io::Result<ScramSource> {
     match route.password.as_deref() {
         None | Some("") => reject(
@@ -1587,7 +1701,8 @@ fn backend_scram_source(route: &Route, login: &Login) -> io::Result<ScramSource>
         ),
         Some(password) if is_scram_secret(password) => match login.passthrough.get() {
             Some(keys)
-                if route.user == login.user
+                if !route.limits.forced_user
+                    && route.user == login.user
                     && keys.user == login.user
                     && keys.secret == password =>
             {
@@ -1747,7 +1862,7 @@ fn status_frame(name: &str, value: &str) -> Bytes {
 mod tests {
     use super::*;
 
-    const RFC_PASSWORD: &[u8] = b"pencil";
+    const RFC_PASSWORD: &str = "pencil";
     const RFC_SALT: &str = "W22ZaJ0SNY7soEsUEjb6gQ==";
     const RFC_CLIENT_FIRST_BARE: &str = "n=user,r=rOprNGfwEbeRWgbNEkqO";
     const RFC_SERVER_FIRST: &str =
@@ -1808,10 +1923,12 @@ mod tests {
         );
     }
 
-    #[test]
-    fn scram_client_matches_rfc_7677_vector() {
+    #[tokio::test]
+    async fn scram_client_matches_rfc_7677_vector() {
         let salt = BASE64.decode(RFC_SALT).unwrap();
-        let salted = salted_password(RFC_PASSWORD, &salt, 4096);
+        let salted = salted_password_async(RFC_PASSWORD.to_owned(), salt, 4096)
+            .await
+            .unwrap();
         let (client_key, server_key) = scram_keys(&salted);
         let (final_message, expected) = scram_client_final(
             &client_key,
@@ -1826,9 +1943,29 @@ mod tests {
     }
 
     #[test]
+    fn backend_scram_requires_verified_server_final_before_authentication_ok() {
+        let expected = BASE64.decode(RFC_SERVER_SIGNATURE).unwrap();
+        let expected = expected.try_into().unwrap();
+        let mut state = ScramClient {
+            source: ScramSource::Keys {
+                client_key: [0; 32],
+                server_key: [0; 32],
+            },
+            bare: String::new(),
+            nonce: String::new(),
+            expected: Some(expected),
+            server_final_verified: false,
+        };
+
+        assert!(require_scram_server_final(Some(&state)).is_err());
+        verify_scram_server_final(&mut state, &format!("v={RFC_SERVER_SIGNATURE}")).unwrap();
+        require_scram_server_final(Some(&state)).unwrap();
+    }
+
+    #[test]
     fn scram_server_accepts_rfc_7677_proof_and_rejects_wrong_password() {
         let salt = BASE64.decode(RFC_SALT).unwrap();
-        let secret = ScramSecret::derive(RFC_PASSWORD, salt.clone(), 4096);
+        let secret = ScramSecret::derive(RFC_PASSWORD, salt.clone(), 4096).unwrap();
         let auth_message =
             format!("{RFC_CLIENT_FIRST_BARE},{RFC_SERVER_FIRST},{RFC_WITHOUT_PROOF}");
         let proof = decode_key(RFC_PROOF).unwrap();
@@ -1836,7 +1973,7 @@ mod tests {
             scram_server_check(&secret, auth_message.as_bytes(), &proof).unwrap();
         assert_eq!(BASE64.encode(server_signature), RFC_SERVER_SIGNATURE);
 
-        let wrong = ScramSecret::derive(b"not-pencil", salt, 4096);
+        let wrong = ScramSecret::derive("not-pencil", salt, 4096).unwrap();
         assert!(scram_server_check(&wrong, auth_message.as_bytes(), &proof).is_none());
     }
 
@@ -2238,6 +2375,7 @@ mod tests {
         });
 
         let route = Route {
+            limits: Default::default(),
             name: "routed_db".to_owned(),
             host: "127.0.0.1".to_owned(),
             database: "backend_db".to_owned(),

@@ -1,6 +1,8 @@
 mod protocol;
+mod tcp_socket_options;
 mod transaction;
 mod txn_cancel;
+mod txn_capacity;
 mod txn_config;
 mod txn_dns;
 mod txn_params;
@@ -25,7 +27,8 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
-use tokio::net::{TcpListener, TcpSocket, UnixListener, UnixSocket};
+use tcp_socket_options::TcpSocketOptions;
+use tokio::net::{TcpListener, TcpSocket, TcpStream, UnixListener, UnixSocket};
 use tokio::signal::unix::{Signal, SignalKind, signal};
 use tokio::task::JoinHandle;
 use transaction::{BoxStream, Runtime};
@@ -142,10 +145,13 @@ async fn serve_transactions(cli: Cli) -> Result<(), Failure> {
         txn_config::log(Level::Log, format!("listening on {listen}"));
     }
     let rt = Runtime::new(config);
+    rt.start_maintenance();
     let connections = Arc::new(AtomicUsize::new(0));
     let admin_only = Arc::new(AtomicBool::new(false));
     let mut listeners = ListenerTasks::default();
     if let Some(tcp) = endpoints.tcp {
+        let tcp = Arc::new(tcp);
+        rt.set_tcp_listener(&tcp);
         listeners.tcp = Some(spawn_tcp_listener(tcp, rt.clone(), connections.clone()));
     }
     if let Some(endpoint) = endpoints.unix {
@@ -221,6 +227,9 @@ async fn bind_endpoints(config: &TxnConfig) -> Result<BoundEndpoints, Failure> {
     let listen_port = config
         .listen_port()
         .map_err(|error| (78, error.to_string()))?;
+    let listen_backlog = config
+        .listen_backlog()
+        .map_err(|error| (78, error.to_string()))?;
     let unix_dir = config.unix_socket_dir();
     let unix_mode = config
         .unix_socket_mode()
@@ -237,47 +246,65 @@ async fn bind_endpoints(config: &TxnConfig) -> Result<BoundEndpoints, Failure> {
 
     let tcp = match listen {
         Some(address) => Some(
-            bind_tcp(address, config.so_reuseport())
-                .await
-                .map_err(|error| (71, format!("could not bind listener {address}: {error}")))?,
+            bind_tcp(
+                address,
+                config.so_reuseport(),
+                &TcpSocketOptions::from_options(&config.options)
+                    .map_err(|error| (78, error.to_string()))?,
+                listen_backlog,
+            )
+            .await
+            .map_err(|error| (71, format!("could not bind listener {address}: {error}")))?,
         ),
         None => None,
     };
     let unix = match unix_dir {
         Some(directory) => Some(
-            UnixEndpoint::bind(&directory, listen_port, unix_mode, unix_group)
-                .await
-                .map_err(|error| (71, format!("could not bind unix socket: {error}")))?,
+            UnixEndpoint::bind_with_backlog(
+                &directory,
+                listen_port,
+                unix_mode,
+                unix_group,
+                listen_backlog,
+            )
+            .await
+            .map_err(|error| (71, format!("could not bind unix socket: {error}")))?,
         ),
         None => None,
     };
     Ok(BoundEndpoints { listen, tcp, unix })
 }
 
-async fn bind_tcp(address: SocketAddr, reuse_port: bool) -> io::Result<TcpListener> {
-    if !reuse_port {
-        return TcpListener::bind(address).await;
-    }
-    #[cfg(target_os = "linux")]
-    {
-        let socket = if address.is_ipv4() {
-            TcpSocket::new_v4()?
-        } else {
-            TcpSocket::new_v6()?
-        };
-        socket.set_reuseaddr(true)?;
+async fn bind_tcp(
+    address: SocketAddr,
+    reuse_port: bool,
+    options: &TcpSocketOptions,
+    backlog: u32,
+) -> io::Result<TcpListener> {
+    let socket = if address.is_ipv4() {
+        TcpSocket::new_v4()?
+    } else {
+        TcpSocket::new_v6()?
+    };
+    socket.set_reuseaddr(true)?;
+    if reuse_port {
+        #[cfg(target_os = "linux")]
         socket.set_reuseport(true)?;
-        socket.bind(address)?;
-        socket.listen(1024)
-    }
-    #[cfg(not(target_os = "linux"))]
-    {
-        let _ = address;
-        Err(io::Error::new(
+        #[cfg(not(target_os = "linux"))]
+        return Err(io::Error::new(
             io::ErrorKind::Unsupported,
             "so_reuseport is only supported on Linux",
-        ))
+        ));
     }
+    socket.bind(address)?;
+    let listener = socket.listen(backlog)?;
+    if let Err(error) = options.apply_listener(&listener) {
+        txn_config::log(
+            Level::Warning,
+            format!("could not set TCP_DEFER_ACCEPT on {address}: {error}"),
+        );
+    }
+    Ok(listener)
 }
 
 struct Signals {
@@ -499,8 +526,16 @@ fn start_client(
     });
 }
 
+fn configure_accepted_tcp_stream(stream: &TcpStream, rt: &Runtime) -> io::Result<()> {
+    let config = rt
+        .config
+        .read()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    TcpSocketOptions::from_options(&config.options)?.apply_stream(stream)
+}
+
 fn spawn_tcp_listener(
-    listener: TcpListener,
+    listener: Arc<TcpListener>,
     rt: Arc<Runtime>,
     connections: Arc<AtomicUsize>,
 ) -> JoinHandle<()> {
@@ -510,6 +545,13 @@ fn spawn_tcp_listener(
                 Ok((stream, peer_addr)) => {
                     let accepted_at = Instant::now();
                     let _ = stream.set_nodelay(true);
+                    if let Err(error) = configure_accepted_tcp_stream(&stream, &rt) {
+                        txn_config::log(
+                            Level::Warning,
+                            format!("could not configure accepted TCP client: {error}"),
+                        );
+                        continue;
+                    }
                     start_client(
                         Box::new(stream),
                         None,
@@ -586,7 +628,18 @@ struct UnixSocketPath {
 }
 
 impl UnixEndpoint {
+    #[cfg(test)]
     async fn bind(directory: &Path, port: u16, mode: u32, group: Option<&str>) -> io::Result<Self> {
+        Self::bind_with_backlog(directory, port, mode, group, 128).await
+    }
+
+    async fn bind_with_backlog(
+        directory: &Path,
+        port: u16,
+        mode: u32,
+        group: Option<&str>,
+        backlog: u32,
+    ) -> io::Result<Self> {
         let directory = fs::canonicalize(directory)?;
         let path = directory.join(format!(".s.PGSQL.{port}"));
         match fs::symlink_metadata(&path) {
@@ -610,7 +663,7 @@ impl UnixEndpoint {
         }
 
         let (socket, socket_path) = bind_unix_socket(&path, mode, group)?;
-        let listener = socket.listen(1024)?;
+        let listener = socket.listen(backlog)?;
         Ok(Self {
             listener,
             socket_path,
@@ -911,14 +964,185 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn so_reuseport_allows_two_instances_on_one_tcp_address() {
-        let probe = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let address = probe.local_addr().unwrap();
-        drop(probe);
-
-        let old = bind_tcp(address, true).await.unwrap();
-        let new = bind_tcp(address, true).await.unwrap();
+        let options = TcpSocketOptions::from_options(&std::collections::HashMap::new()).unwrap();
+        let old = bind_tcp("127.0.0.1:0".parse().unwrap(), true, &options, 128)
+            .await
+            .unwrap();
+        let address = old.local_addr().unwrap();
+        let new = bind_tcp(address, true, &options, 128).await.unwrap();
         assert_eq!(old.local_addr().unwrap(), address);
         assert_eq!(new.local_addr().unwrap(), address);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn tcp_listener_applies_defer_accept_from_config_and_reconfiguration() {
+        let dir = test_dir("tcp-defer-accept");
+        let options = TcpSocketOptions::from_options(&std::collections::HashMap::new()).unwrap();
+        let reservation = bind_tcp("127.0.0.1:0".parse().unwrap(), true, &options, 128)
+            .await
+            .unwrap();
+        let port = reservation.local_addr().unwrap().port();
+        let config_path = dir.join("pgbrouncer.ini");
+        fs::write(
+            &config_path,
+            format!(
+                "[pgbouncer]\nlisten_addr = 127.0.0.1\nlisten_port = {port}\n\
+                 so_reuseport = 1\nunix_socket_dir =\ntcp_defer_accept = 1\n\
+                 pool_mode = transaction\nauth_type = trust\n\
+                 [databases]\napp = host=127.0.0.1 port=5432 dbname=app user=app_user\n"
+            ),
+        )
+        .unwrap();
+        let config = TxnConfig::load(&config_path).unwrap();
+        let endpoints = bind_endpoints(&config).await.unwrap();
+        let listener = Arc::new(endpoints.tcp.unwrap());
+        drop(reservation);
+        let runtime = Runtime::new(config);
+        runtime.set_tcp_listener(&listener);
+        assert!(
+            get_listener_socket_option(&listener, libc::TCP_DEFER_ACCEPT) >= 45,
+            "Linux must apply at least the configured 45-second defer interval"
+        );
+
+        runtime
+            .config
+            .write()
+            .unwrap()
+            .options
+            .insert("tcp_defer_accept".to_owned(), "0".to_owned());
+        runtime.apply_tcp_listener_options();
+        assert_eq!(
+            get_listener_socket_option(&listener, libc::TCP_DEFER_ACCEPT),
+            0
+        );
+
+        let options = {
+            let config = runtime.config.read().unwrap();
+            TcpSocketOptions::from_options(&config.options).unwrap()
+        };
+        let new_listener = bind_tcp("127.0.0.1:0".parse().unwrap(), false, &options, 128)
+            .await
+            .unwrap();
+        assert_eq!(
+            get_listener_socket_option(&new_listener, libc::TCP_DEFER_ACCEPT),
+            0
+        );
+
+        drop((listener, new_listener));
+        // A draining runtime releases the listening port with its accept task.
+        let rebound = TcpListener::bind(("127.0.0.1", port)).await.unwrap();
+        drop(rebound);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    fn get_listener_socket_option(listener: &TcpListener, option: libc::c_int) -> libc::c_int {
+        use std::os::fd::AsRawFd;
+
+        let mut value = 0;
+        let mut length = std::mem::size_of_val(&value) as libc::socklen_t;
+        let status = unsafe {
+            libc::getsockopt(
+                listener.as_raw_fd(),
+                libc::IPPROTO_TCP,
+                option,
+                &mut value as *mut libc::c_int as *mut libc::c_void,
+                &mut length,
+            )
+        };
+        assert_eq!(status, 0, "getsockopt({option}) failed");
+        value
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn accepted_tcp_streams_use_current_options_and_keep_old_socket_values() {
+        use std::os::fd::AsRawFd;
+
+        fn get_int(fd: libc::c_int, level: libc::c_int, option: libc::c_int) -> libc::c_int {
+            let mut value = 0;
+            let mut length = std::mem::size_of_val(&value) as libc::socklen_t;
+            let status = unsafe {
+                libc::getsockopt(
+                    fd,
+                    level,
+                    option,
+                    &mut value as *mut libc::c_int as *mut libc::c_void,
+                    &mut length,
+                )
+            };
+            assert_eq!(status, 0, "getsockopt({option}) failed");
+            value
+        }
+
+        let dir = test_dir("accepted-tcp-options");
+        let config_path = dir.join("pgbrouncer.ini");
+        fs::write(
+            &config_path,
+            "[pgbouncer]\nlisten_addr = 127.0.0.1\nunix_socket_dir =\n\
+             tcp_keepalive = 1\ntcp_keepidle = 61\ntcp_keepintvl = 7\n\
+             tcp_keepcnt = 4\ntcp_user_timeout = 1234\n\
+             [databases]\napp = host=127.0.0.1 port=5432 dbname=app user=app_user\n",
+        )
+        .unwrap();
+        let runtime = Runtime::new(TxnConfig::load(&config_path).unwrap());
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let client = TcpStream::connect(address);
+        let (client, old_stream) = tokio::join!(client, listener.accept());
+        let client = client.unwrap();
+        let (old_stream, _) = old_stream.unwrap();
+        configure_accepted_tcp_stream(&old_stream, &runtime).unwrap();
+
+        runtime
+            .config
+            .write()
+            .unwrap()
+            .options
+            .insert("tcp_keepidle".to_owned(), "89".to_owned());
+        let new_client = TcpStream::connect(address);
+        let (new_client, new_stream) = tokio::join!(new_client, listener.accept());
+        let new_client = new_client.unwrap();
+        let (new_stream, _) = new_stream.unwrap();
+        configure_accepted_tcp_stream(&new_stream, &runtime).unwrap();
+
+        assert_eq!(
+            get_int(
+                old_stream.as_raw_fd(),
+                libc::IPPROTO_TCP,
+                libc::TCP_KEEPIDLE
+            ),
+            61
+        );
+        assert_eq!(
+            get_int(
+                new_stream.as_raw_fd(),
+                libc::IPPROTO_TCP,
+                libc::TCP_KEEPIDLE
+            ),
+            89
+        );
+        assert_eq!(
+            get_int(
+                old_stream.as_raw_fd(),
+                libc::IPPROTO_TCP,
+                libc::TCP_USER_TIMEOUT
+            ),
+            1234
+        );
+        assert_eq!(
+            get_int(
+                new_stream.as_raw_fd(),
+                libc::IPPROTO_TCP,
+                libc::TCP_USER_TIMEOUT
+            ),
+            1234
+        );
+
+        drop((client, old_stream, new_client, new_stream));
+        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[tokio::test]
@@ -1174,7 +1398,6 @@ mod tests {
         let dir = test_dir("unix-only");
         let probe = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = probe.local_addr().unwrap().port();
-        drop(probe);
 
         let config_path = dir.join("pgbrouncer.ini");
         let source = format!(
@@ -1192,8 +1415,7 @@ mod tests {
         assert!(endpoints.unix.is_some());
         assert!(dir.join(format!(".s.PGSQL.{port}")).exists());
 
-        let tcp = TcpListener::bind(("127.0.0.1", port)).await.unwrap();
-        drop(tcp);
+        drop(probe);
         drop(endpoints);
         fs::remove_dir_all(&dir).unwrap();
     }

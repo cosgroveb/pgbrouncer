@@ -2,27 +2,31 @@ use std::collections::{HashMap, VecDeque};
 use std::future::Future;
 use std::io;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, PoisonError, RwLock};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, PoisonError, RwLock, Weak};
 use std::time::{Duration, Instant};
 
 use bytes::{Buf, Bytes, BytesMut};
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, ReadHalf, WriteHalf};
-use tokio::time::{sleep_until, timeout, timeout_at};
+use tokio::net::TcpListener;
+use tokio::sync::watch;
+use tokio::time::{sleep_until, timeout};
 
 use crate::protocol::{FrameReader, frame, frame_body, frame_kind};
+use crate::tcp_socket_options::TcpSocketOptions;
 use crate::txn_cancel::{CancelBinding, CancelKey, CancelTarget};
+use crate::txn_config::duration_option;
 use crate::txn_config::{self, Level, Route, TxnConfig, log};
 use crate::txn_params::{Attach, Tracking, Vars, Welcome, apply_startup_param};
-use crate::txn_pool::{Backend, Pool, duration_option};
+use crate::txn_pool::{Backend, Pool};
 use crate::txn_prepared::{ClientStatements, Counts, Exchange};
 use crate::txn_registry::PoolRegistry;
 use crate::txn_startup::{
     Login, Startup, authenticate, client_frame, client_welcome, pooler_error, read_startup,
 };
 use crate::txn_state::{
-    ClientAdmission, ClientInfo, ClientSlot, ClientState, Control, PreparedEvent, ShutdownMode,
-    is_shutdown_error, serve_admin, shutdown_error,
+    ClientAdmission, ClientInfo, ClientLimitExceeded, ClientSlot, ClientState, Control,
+    PreparedEvent, ShutdownMode, is_shutdown_error, serve_admin, shutdown_error,
 };
 
 const ADMIN_DATABASE: &str = "pgbouncer";
@@ -30,6 +34,8 @@ const ATTACH_TIMEOUT: Duration = Duration::from_secs(30);
 const FRAME_WRITE_TIMEOUT: Duration = Duration::from_secs(30);
 const BUFFER_LIMIT: usize = 1024 * 1024;
 const INBOX_LIMIT: usize = 1024;
+const DEFAULT_CANCEL_WAIT_TIMEOUT: Duration = Duration::from_secs(10);
+const DEFAULT_QUERY_WAIT_NOTIFY: Duration = Duration::from_secs(5);
 const DEFAULT_MAX_PREPARED_STATEMENTS: usize = 200;
 
 /// A frontend or backend socket. Plain TCP and Unix streams both fit.
@@ -41,9 +47,12 @@ pub type BoxStream = Box<dyn Wire>;
 
 pub struct Runtime {
     pub config: RwLock<TxnConfig>,
+    tcp_listener: RwLock<Weak<TcpListener>>,
     pub control: Control,
     pub registry: PoolRegistry,
     max_prepared_statements: AtomicUsize,
+    maintenance_started: AtomicBool,
+    config_changed: watch::Sender<()>,
 }
 
 impl Runtime {
@@ -52,9 +61,12 @@ impl Runtime {
             max_prepared_statements(&config.options).unwrap_or(DEFAULT_MAX_PREPARED_STATEMENTS);
         Arc::new(Self {
             config: RwLock::new(config),
+            tcp_listener: RwLock::new(Weak::new()),
             control: Control::new(),
             registry: PoolRegistry::new(),
             max_prepared_statements: AtomicUsize::new(max_prepared_statements),
+            maintenance_started: AtomicBool::new(false),
+            config_changed: watch::channel(()).0,
         })
     }
 
@@ -67,6 +79,8 @@ impl Runtime {
             "auth_query",
             "auth_type",
             "ignore_startup_parameters",
+            "scram_iterations",
+            "stats_users",
             "track_extra_parameters",
         ]
         .into_iter()
@@ -80,6 +94,7 @@ impl Runtime {
         let databases = config
             .databases
             .get(&login.database)
+            .or_else(|| config.databases.get("*"))
             .and_then(|settings| settings.get("auth_query"))
             .map(|query| {
                 HashMap::from([(
@@ -119,7 +134,11 @@ impl Runtime {
                 route.pool_mode()
             )));
         }
-        let pool = self.registry.get_or_create(&route, self.control.clone())?;
+        let pool = self.registry.get_or_create(
+            &route,
+            config.is_auto_database(&login.database),
+            self.control.clone(),
+        )?;
         Ok((route, pool))
     }
 
@@ -132,10 +151,81 @@ impl Runtime {
     /// Reconciles backend pools with the current configuration.
     pub fn reconcile_pools(&self) {
         let config = self.config.read().unwrap_or_else(PoisonError::into_inner);
-        self.registry.reconcile(&config);
+        self.registry.reconcile(&config, &self.control);
+        self.registry
+            .warm_configured_min_pool_sizes(&config, &self.control);
         if let Ok(limit) = max_prepared_statements(&config.options) {
             self.max_prepared_statements.store(limit, Ordering::Relaxed);
         }
+        self.config_changed.send_replace(());
+    }
+
+    /// Recompute a pending login deadline from its original start when the
+    /// configuration changes, including when a disabled timer becomes active.
+    async fn login_deadline(
+        &self,
+        started: Instant,
+        policy: impl Fn(&TxnConfig) -> io::Result<Option<(Duration, &'static str)>>,
+    ) -> io::Result<&'static str> {
+        let mut changes = self.config_changed.subscribe();
+        loop {
+            let deadline = {
+                let config = self.config.read().unwrap_or_else(PoisonError::into_inner);
+                policy(&config)?
+            };
+            match deadline {
+                Some((duration, reason)) => {
+                    tokio::select! {
+                        biased;
+                        _ = changes.changed() => {},
+                        _ = sleep_until((started + duration).into()) => return Ok(reason),
+                    }
+                }
+                None => {
+                    // The runtime owns the sender through this await.
+                    let _ = changes.changed().await;
+                }
+            }
+        }
+    }
+
+    /// Starts route warm-up and periodic pool/database lifecycle maintenance.
+    pub fn start_maintenance(self: &Arc<Self>) {
+        self.ensure_maintenance();
+    }
+
+    fn ensure_maintenance(self: &Arc<Self>) {
+        if self
+            .maintenance_started
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return;
+        }
+        let config = self
+            .config
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        self.registry
+            .warm_configured_min_pool_sizes(&config, &self.control);
+        let runtime = Arc::downgrade(self);
+        tokio::spawn(async move {
+            let mut interval = tokio::time::interval(Duration::from_secs(1));
+            loop {
+                interval.tick().await;
+                let Some(runtime) = runtime.upgrade() else {
+                    return;
+                };
+                let config = runtime
+                    .config
+                    .read()
+                    .unwrap_or_else(PoisonError::into_inner);
+                if let Err(error) = runtime.registry.maintain(&config, &runtime.control) {
+                    log(Level::Error, format!("pool maintenance failed: {error}"));
+                }
+            }
+        });
     }
 
     /// Reconnects the selected database pools, or every pool when no database
@@ -174,8 +264,40 @@ impl Runtime {
     /// Reloads configuration and reconciles existing backend pools.
     pub fn reload_config(&self) -> io::Result<()> {
         txn_config::reload_shared(&self.config)?;
+        self.apply_tcp_listener_options();
         self.reconcile_pools();
         Ok(())
+    }
+
+    pub fn set_tcp_listener(&self, listener: &Arc<TcpListener>) {
+        *self
+            .tcp_listener
+            .write()
+            .unwrap_or_else(PoisonError::into_inner) = Arc::downgrade(listener);
+        self.apply_tcp_listener_options();
+    }
+
+    /// Applies the current `tcp_defer_accept` setting to an open TCP listener.
+    pub fn apply_tcp_listener_options(&self) {
+        let listener = self
+            .tcp_listener
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .upgrade();
+        let Some(listener) = listener else {
+            return;
+        };
+        let result = {
+            let config = self.config.read().unwrap_or_else(PoisonError::into_inner);
+            TcpSocketOptions::from_options(&config.options)
+                .and_then(|options| options.apply_listener(&listener))
+        };
+        if let Err(error) = result {
+            txn_config::log(
+                Level::Warning,
+                format!("could not update TCP_DEFER_ACCEPT: {error}"),
+            );
+        }
     }
 }
 
@@ -188,57 +310,76 @@ pub async fn serve(
     accepted_at: Instant,
     peer_addr: Option<std::net::SocketAddr>,
 ) -> io::Result<()> {
+    // PgBouncer counts an accepted socket before it reads the startup packet.
+    // Keep the guard across startup parsing, authentication, and the session.
+    let admission = rt.control.admit_pending_client();
+    rt.ensure_maintenance();
     let mut socket = Some(socket);
-    let timeout_result = {
-        let config = rt.config.read().unwrap_or_else(PoisonError::into_inner);
-        config.client_login_timeout()
-    };
-    let client_login_timeout = match timeout_result {
-        Ok(timeout) => timeout,
-        Err(error) => {
-            reject(
-                socket.as_mut().expect("frontend socket is available"),
-                &error,
-            )
-            .await;
-            return Ok(());
-        }
-    };
     let mut phase = LoginPhase::Startup;
-    let prepare = prepare_connection(
-        &mut socket,
-        &mut phase,
-        Arc::clone(&rt),
-        local_peer,
-        admin_only,
-        peer_addr,
-    );
-    let prepared = if client_login_timeout.is_zero() {
-        prepare.await?
-    } else {
-        match timeout_at(
-            tokio::time::Instant::from_std(accepted_at + client_login_timeout),
-            prepare,
-        )
-        .await
-        {
-            Ok(result) => result?,
-            Err(_) => {
-                if matches!(
-                    phase,
-                    LoginPhase::WaitingForWelcome | LoginPhase::BackendLogin
-                ) && let Some(socket) = socket.as_mut()
-                {
-                    reject_with(socket, "08P01", "client_login_timeout (server down)").await;
-                }
-                return Ok(());
-            }
+    let prepared = tokio::select! {
+        result = prepare_connection(
+            &mut socket, &mut phase, Arc::clone(&rt), local_peer,
+            admin_only, peer_addr, admission,
+        ) => Some(result?),
+        result = rt.login_deadline(accepted_at, |config| {
+            let duration = config.client_login_timeout()?;
+            Ok((!duration.is_zero()).then_some((duration, "client_login_timeout")))
+        }) => {
+            result?;
+            None
         }
+    };
+    let Some(prepared) = prepared else {
+        let reason = match phase {
+            LoginPhase::Startup | LoginPhase::Authentication => "client_login_timeout",
+            LoginPhase::WaitingForWelcome | LoginPhase::BackendLogin => {
+                "client_login_timeout (server down)"
+            }
+            // A partially written welcome frame cannot be followed by an error.
+            LoginPhase::FrontendWelcome => return Ok(()),
+        };
+        if let Some(socket) = socket.as_mut() {
+            reject_with(socket, "08P01", reason).await;
+        }
+        return Ok(());
     };
 
     match prepared {
         PreparedConnection::Session(session) => (*session).run().await,
-        PreparedConnection::Admin(socket, login) => {
+        PreparedConnection::Cancel(binding, _admission) => {
+            let _cancel_socket = socket.take();
+            if let Some(binding) = binding {
+                let cancel_wait_timeout = {
+                    let config = rt.config.read().unwrap_or_else(PoisonError::into_inner);
+                    duration_option(
+                        &config.options,
+                        "cancel_wait_timeout",
+                        DEFAULT_CANCEL_WAIT_TIMEOUT,
+                    )
+                };
+                match cancel_wait_timeout {
+                    Ok(wait_timeout) => {
+                        if let Err(error) = binding.dispatch(wait_timeout).await {
+                            if error.to_string() == "cancel_wait_timeout" {
+                                log(Level::Log, "closing because: cancel_wait_timeout");
+                            } else {
+                                log(
+                                    Level::Log,
+                                    format!("could not dispatch PostgreSQL cancel: {error}"),
+                                );
+                            }
+                        }
+                    }
+                    Err(error) => log(
+                        Level::Log,
+                        format!("could not read cancel_wait_timeout: {error}"),
+                    ),
+                }
+            }
+            Ok(())
+        }
+        PreparedConnection::Admin(socket, login, admission) => {
+            let _admission = admission;
             serve_admin(socket, rt, *login, local_peer).await
         }
         PreparedConnection::Done => Ok(()),
@@ -247,7 +388,8 @@ pub async fn serve(
 
 enum PreparedConnection {
     Session(Box<Session>),
-    Admin(BoxStream, Box<Login>),
+    Cancel(Option<Arc<CancelBinding>>, ClientAdmission),
+    Admin(BoxStream, Box<Login>, ClientAdmission),
     Done,
 }
 
@@ -336,6 +478,7 @@ async fn prepare_connection(
     local_peer: Option<u32>,
     admin_only: bool,
     peer_addr: Option<std::net::SocketAddr>,
+    mut admission: ClientAdmission,
 ) -> io::Result<PreparedConnection> {
     let socket = socket_slot.as_mut().expect("frontend socket is available");
     let remote_ip = peer_addr.map(|address| address.ip());
@@ -348,28 +491,71 @@ async fn prepare_connection(
     };
     let login = match startup {
         Startup::Cancel(key) => {
-            if let Some(binding) = rt.control.lookup_cancel_key(key)
-                && let Err(error) = binding.dispatch().await
-            {
-                log(
-                    Level::Log,
-                    format!("could not dispatch PostgreSQL cancel: {error}"),
-                );
-            }
-            return Ok(PreparedConnection::Done);
+            return Ok(PreparedConnection::Cancel(
+                rt.control.lookup_cancel_key(key),
+                admission,
+            ));
         }
         Startup::Login(login) => *login,
     };
     *phase = LoginPhase::Authentication;
 
     if login.database == ADMIN_DATABASE {
+        // The admin database bypasses the global admission limit, but its
+        // accepted socket remains visible in the process-wide count.
+        let admin_role = crate::txn_state::is_admin(&rt, &login, local_peer);
+        let stats_user = {
+            let config = rt.config.read().unwrap_or_else(PoisonError::into_inner);
+            config.user_list_contains("stats_users", &login.user)
+        };
+        if !admin_role && stats_user {
+            // Stats-only console logins reserve scoped capacity before auth so
+            // concurrent password prompts cannot exceed either client cap.
+            let client_limits = {
+                let config = rt.config.read().unwrap_or_else(PoisonError::into_inner);
+                config.client_limits(ADMIN_DATABASE, &login.user)
+            };
+            let (max_database_clients, max_user_clients) = match client_limits {
+                Ok(limits) => limits,
+                Err(error) => {
+                    reject(socket, &error).await;
+                    return Ok(PreparedConnection::Done);
+                }
+            };
+            if let Err(limit) = rt.control.try_admit_scoped_client(
+                &mut admission,
+                ADMIN_DATABASE,
+                max_database_clients,
+                &login.user,
+                max_user_clients,
+            ) {
+                let message = match limit {
+                    ClientLimitExceeded::Database => {
+                        "client connections exceeded (max_db_client_connections)"
+                    }
+                    ClientLimitExceeded::User => {
+                        "client connections exceeded (max_user_client_connections)"
+                    }
+                };
+                reject_with(socket, "53300", message).await;
+                return Ok(PreparedConnection::Done);
+            }
+        }
         let config = rt.authentication_config(&login);
         if let Err(error) = authenticate(socket, &login, &config, local_peer, remote_ip).await {
             reject(socket, &error).await;
             return Ok(PreparedConnection::Done);
         }
+        if admin_role {
+            rt.control
+                .admit_scoped_admin_client(&mut admission, ADMIN_DATABASE, &login.user);
+        }
         let frontend = socket_slot.take().expect("frontend socket is available");
-        return Ok(PreparedConnection::Admin(frontend, Box::new(login)));
+        return Ok(PreparedConnection::Admin(
+            frontend,
+            Box::new(login),
+            admission,
+        ));
     }
 
     if admin_only || rt.control.shutdown_mode() != ShutdownMode::None {
@@ -387,10 +573,13 @@ async fn prepare_connection(
             return Ok(PreparedConnection::Done);
         }
     };
-    let Some(admission) = rt.control.try_admit_client(max_client_conn) else {
+    if !rt
+        .control
+        .try_promote_client(&mut admission, max_client_conn)
+    {
         reject_with(socket, "53300", "max_client_conn limit reached").await;
         return Ok(PreparedConnection::Done);
-    };
+    }
 
     let route = match rt.route_for_login(&login) {
         Ok(route) => route,
@@ -399,6 +588,35 @@ async fn prepare_connection(
             return Ok(PreparedConnection::Done);
         }
     };
+    let client_limits = {
+        let config = rt.config.read().unwrap_or_else(PoisonError::into_inner);
+        config.client_limits(&route.name, &login.user)
+    };
+    let (max_database_clients, max_user_clients) = match client_limits {
+        Ok(limits) => limits,
+        Err(error) => {
+            reject(socket, &error).await;
+            return Ok(PreparedConnection::Done);
+        }
+    };
+    if let Err(limit) = rt.control.try_admit_scoped_client(
+        &mut admission,
+        &route.name,
+        max_database_clients,
+        &login.user,
+        max_user_clients,
+    ) {
+        let message = match limit {
+            ClientLimitExceeded::Database => {
+                "client connections exceeded (max_db_client_connections)"
+            }
+            ClientLimitExceeded::User => {
+                "client connections exceeded (max_user_client_connections)"
+            }
+        };
+        reject_with(socket, "53300", message).await;
+        return Ok(PreparedConnection::Done);
+    }
     if rt.control.database_disabled(&route.name) {
         reject_with(
             socket,
@@ -422,6 +640,7 @@ async fn prepare_connection(
     };
     let mut client_slot = rt.control.register_pending_client(ClientInfo {
         user: login.user.clone(),
+        pool_user: route.user.clone(),
         database: route.name.clone(),
         remote_addr: peer_addr.map_or_else(String::new, |addr| addr.ip().to_string()),
         remote_port: peer_addr.map_or(0, |addr| addr.port()),
@@ -448,12 +667,20 @@ async fn prepare_connection(
         return Ok(PreparedConnection::Done);
     }
 
-    let (limits, max_prepared) = match (
-        Limits::from_options(&route.options),
-        max_prepared_statements(&route.options),
-    ) {
-        (Ok(limits), Ok(max_prepared)) => (limits, max_prepared),
-        (Err(error), _) | (_, Err(error)) => {
+    let config_changes = rt.config_changed.subscribe();
+    let timeout_options = {
+        let config = rt.config.read().unwrap_or_else(PoisonError::into_inner);
+        (
+            Limits::for_login(&config, &login),
+            max_prepared_statements(&route.options),
+            query_wait_notify(&config.options),
+        )
+    };
+    let (limits, max_prepared, query_wait_notify) = match timeout_options {
+        (Ok(limits), Ok(max_prepared), Ok(query_wait_notify)) => {
+            (limits, max_prepared, query_wait_notify)
+        }
+        (Err(error), _, _) | (_, Err(error), _) | (_, _, Err(error)) => {
             reject(socket, &error).await;
             return Ok(PreparedConnection::Done);
         }
@@ -481,6 +708,13 @@ async fn prepare_connection(
                     reject_with(socket, "57P01", "server shutting down").await;
                     return Ok(PreparedConnection::Done);
                 },
+                deadline = rt.login_deadline(Instant::now(), |config| {
+                    let limits = Limits::for_login(config, &login)?;
+                    let wait = (!limits.query_wait.is_zero())
+                        .then_some((limits.query_wait, "query_wait_timeout"));
+                    Ok(limits.query_while_waiting.map(|d| (d, "query_timeout"))
+                        .into_iter().chain(wait).min_by_key(|(duration, _)| *duration))
+                }) => Err(io::Error::new(io::ErrorKind::TimedOut, deadline?)),
                 result = pool.clone().login_fresh(login.clone()) => result,
             };
             *phase = LoginPhase::FrontendWelcome;
@@ -493,6 +727,7 @@ async fn prepare_connection(
             }
         }
     };
+    pool.maintain_min_pool_size(Arc::clone(&login));
     let frames = match welcome.client_frames(&mut client) {
         Ok(frames) => frames,
         Err(error) => {
@@ -532,16 +767,20 @@ async fn prepare_connection(
         runtime: Arc::clone(&rt),
         control: rt.control.clone(),
         database: route.name.clone(),
+        pool_user: route.user.clone(),
         pool,
         login,
         welcome,
         client,
         client_slot,
         limits,
+        query_wait_notify,
+        wait_notification_sent: false,
         statements: ClientStatements::new(),
         exchange: Exchange::new(),
         last_client_at: Instant::now(),
         checkout_started: Instant::now(),
+        config_changes,
         client_reader: FrameReader::new(reader),
         client_writer: writer,
         to_client: BytesMut::new(),
@@ -551,6 +790,7 @@ async fn prepare_connection(
         flow: Flow::default(),
         checkout: None,
         cancel_binding,
+        cancel_deferred_detach: false,
         _cancel_registration: registration,
         _admission: admission,
     };
@@ -568,18 +808,53 @@ struct Limits {
     transaction: Option<Duration>,
     query: Option<Duration>,
     query_while_waiting: Option<Duration>,
+    query_wait: Duration,
 }
 
 impl Limits {
-    fn from_options(options: &HashMap<String, String>) -> io::Result<Self> {
+    fn for_login(config: &TxnConfig, login: &Login) -> io::Result<Self> {
+        let database = config
+            .databases
+            .get(&login.database)
+            .or_else(|| config.databases.get("*"));
+        let user = config.users.get(&login.user);
+        let user_timeout = |name: &str| {
+            let options = user
+                .filter(|options| options.contains_key(name))
+                .unwrap_or(&config.options);
+            limit(options, name)
+        };
+        let wait_options = [user, database]
+            .into_iter()
+            .flatten()
+            .find(|options| options.contains_key("query_wait_timeout"))
+            .unwrap_or(&config.options);
         Ok(Self {
-            client_idle: limit(options, "client_idle_timeout")?,
-            idle_transaction: limit(options, "idle_transaction_timeout")?,
-            transaction: limit(options, "transaction_timeout")?,
-            query: limit(options, "query_timeout")?,
-            query_while_waiting: None,
+            client_idle: user_timeout("client_idle_timeout")?,
+            idle_transaction: user_timeout("idle_transaction_timeout")?,
+            transaction: user_timeout("transaction_timeout")?,
+            query: user_timeout("query_timeout")?,
+            query_while_waiting: limit(&config.options, "query_timeout")?,
+            query_wait: duration_option(
+                wait_options,
+                "query_wait_timeout",
+                Duration::from_secs(120),
+            )?,
         })
     }
+}
+
+fn query_wait_notify(options: &HashMap<String, String>) -> io::Result<Duration> {
+    let seconds = match options.get("query_wait_notify") {
+        Some(value) => value.parse::<u64>().map_err(|_| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("query_wait_notify must be a whole number of seconds: {value}"),
+            )
+        })?,
+        None => DEFAULT_QUERY_WAIT_NOTIFY.as_secs(),
+    };
+    Ok(Duration::from_secs(seconds))
 }
 
 fn limit(options: &HashMap<String, String>, name: &str) -> io::Result<Option<Duration>> {
@@ -633,16 +908,20 @@ struct Session {
     runtime: Arc<Runtime>,
     control: Control,
     database: String,
+    pool_user: String,
     pool: Arc<Pool>,
     login: Arc<Login>,
     welcome: Arc<Welcome>,
     client: Vars,
     client_slot: ClientSlot,
     limits: Limits,
+    query_wait_notify: Duration,
+    wait_notification_sent: bool,
     statements: ClientStatements,
     exchange: Exchange,
     last_client_at: Instant,
     checkout_started: Instant,
+    config_changes: watch::Receiver<()>,
     client_reader: FrameReader<ReadHalf<BoxStream>>,
     client_writer: WriteHalf<BoxStream>,
     to_client: BytesMut,
@@ -652,6 +931,7 @@ struct Session {
     flow: Flow,
     checkout: Option<CheckoutFuture>,
     cancel_binding: Arc<CancelBinding>,
+    cancel_deferred_detach: bool,
     _cancel_registration: CancelRegistration,
     _admission: ClientAdmission,
 }
@@ -659,11 +939,13 @@ struct Session {
 enum Event {
     Done,
     Timer,
+    ConfigChanged,
     Client(io::Result<Option<Bytes>>),
     Backend(io::Result<Option<Bytes>>),
     ToClient(io::Result<usize>),
     ToBackend(io::Result<usize>),
     Checkout(io::Result<Box<Backend>>),
+    CancelCycleComplete,
     Cancelled,
 }
 
@@ -703,6 +985,7 @@ impl Session {
                 ),
                 None => (None, None),
             };
+            let cancel_deferred_detach = self.cancel_deferred_detach;
 
             let event = tokio::select! {
                 frame = self.client_reader.read_frame(), if client_ready => Event::Client(frame),
@@ -714,7 +997,12 @@ impl Session {
                     Event::ToBackend(written)
                 }
                 ready = await_checkout(&mut self.checkout), if checking => Event::Checkout(ready),
+                _ = self.cancel_binding.wait_for_cancel_complete(), if cancel_deferred_detach => {
+                    Event::CancelCycleComplete
+                }
+                _ = self.control.shutdown_refuses_work(), if cancel_deferred_detach => Event::Cancelled,
                 _ = self.client_slot.cancelled() => Event::Cancelled,
+                _ = self.config_changes.changed() => Event::ConfigChanged,
                 _ = sleep_until(deadline.map_or_else(tokio::time::Instant::now, tokio::time::Instant::from_std)),
                     if deadline.is_some() => Event::Timer,
                 else => Event::Done,
@@ -723,8 +1011,20 @@ impl Session {
             match event {
                 Event::Done => return Ok(()),
                 Event::Cancelled => return Ok(()),
+                Event::CancelCycleComplete => {
+                    self.cancel_deferred_detach = false;
+                    if self.backend.is_some() && self.flow.is_idle() && self.exchange.is_idle() {
+                        self.detach().await?;
+                    }
+                }
+                Event::ConfigChanged => self.refresh_timeouts()?,
                 Event::Timer => {
-                    if let Some(message) = self.expire(Instant::now()) {
+                    let now = Instant::now();
+                    if self.wait_notify_expired(now) {
+                        self.to_client.extend_from_slice(&wait_notice());
+                        self.wait_notification_sent = true;
+                    }
+                    if let Some(message) = self.expire(now) {
                         log(Level::Log, format!("closing because: {message}"));
                         self.to_client
                             .extend_from_slice(&pooler_error("08P01", message));
@@ -739,7 +1039,9 @@ impl Session {
                     if self.backend.is_some() || !matches!(frame_kind(&message), b'S' | b'H') {
                         self.flow.start_request();
                     }
-                    self.begin_cancel_request(&message).await;
+                    if !self.begin_cancel_request(&message).await? {
+                        return Ok(());
+                    }
                     if self.checkout.is_some() {
                         self.inbox.push_back(message);
                     } else if self.on_client(message).await? == Step::Close {
@@ -748,8 +1050,16 @@ impl Session {
                 }
                 Event::Client(_) => return Ok(()),
                 Event::Backend(Ok(Some(message))) => self.on_backend(message).await?,
-                Event::Backend(Ok(None)) => return Err(backend_closed()),
-                Event::Backend(Err(error)) => return Err(error),
+                Event::Backend(Ok(None)) => {
+                    log(Level::Log, "closing because: server conn crashed?");
+                    return Err(backend_closed());
+                }
+                Event::Backend(Err(error)) => {
+                    if error.kind() != io::ErrorKind::InvalidData {
+                        log(Level::Log, "closing because: server conn crashed?");
+                    }
+                    return Err(error);
+                }
                 Event::ToClient(Ok(0)) | Event::ToClient(Err(_)) => return Ok(()),
                 Event::ToClient(Ok(written)) => self.to_client.advance(written),
                 Event::ToBackend(Ok(0)) => {
@@ -761,7 +1071,10 @@ impl Session {
                 Event::ToBackend(Ok(written)) => {
                     self.to_backend.advance(written);
                     if self.to_backend.is_empty()
-                        && let Err(error) = self.cancel_binding.activate_request().await
+                        && let Err(error) = self
+                            .cancel_binding
+                            .activate_request(self.cancel_wait_timeout())
+                            .await
                     {
                         log(
                             Level::Log,
@@ -795,8 +1108,11 @@ impl Session {
     /// attach leaves the backend in an unknown state, so it is closed.
     async fn attach(&mut self, mut backend: Backend) -> io::Result<()> {
         self.apply_settings(&mut backend).await?;
-        self.control
-            .record_assignment(&self.database, self.checkout_started.elapsed());
+        self.control.record_assignment(
+            &self.database,
+            &self.pool_user,
+            self.checkout_started.elapsed(),
+        );
         self.client_slot.set_state(ClientState::Active);
         self.backend = Some(backend);
         self.exchange = Exchange::new();
@@ -875,7 +1191,8 @@ impl Session {
                 backend.endpoint.clone(),
                 backend.backend_key,
                 self.pool.route_snapshot(),
-            ))
+                self.pool.cancel_capacity(),
+            )?)
         };
         self.client_slot
             .set_prepared_statements(self.statements.len());
@@ -883,12 +1200,13 @@ impl Session {
             .server
             .set_prepared_statements(backend.statements.len());
 
-        self.control.record_client_bytes(&self.database, received);
+        self.control
+            .record_client_bytes(&self.database, &self.pool_user, received);
         self.record_counts(out.counts);
         for frame in out.to_backend {
             self.count_request(&frame);
             self.control
-                .record_server_bytes(&self.database, frame.len() as u64);
+                .record_server_bytes(&self.database, &self.pool_user, frame.len() as u64);
             self.to_backend.extend_from_slice(&frame);
         }
         for frame in out.to_client {
@@ -912,24 +1230,66 @@ impl Session {
         }
     }
 
-    async fn begin_cancel_request(&mut self, message: &[u8]) {
+    async fn begin_cancel_request(&mut self, message: &[u8]) -> io::Result<bool> {
         if matches!(frame_kind(message), b'Q' | b'F' | b'E') {
-            self.cancel_binding.begin_request().await;
+            while self.cancel_binding.cancel_in_flight().await {
+                let binding = Arc::clone(&self.cancel_binding);
+                let control = self.control.clone();
+                tokio::select! {
+                    _ = binding.wait_for_cancel_complete() => {},
+                    _ = self.client_slot.cancelled() => return Ok(false),
+                    _ = control.shutdown_refuses_work() => return Ok(false),
+                }
+                if self.backend.is_some() && self.flow.is_idle() && self.exchange.is_idle() {
+                    self.cancel_deferred_detach = false;
+                    self.detach().await?;
+                }
+            }
+            return Ok(self.cancel_binding.begin_request().await);
+        }
+        Ok(true)
+    }
+
+    fn cancel_wait_timeout(&self) -> Duration {
+        let config = self
+            .runtime
+            .config
+            .read()
+            .unwrap_or_else(PoisonError::into_inner);
+        match duration_option(
+            &config.options,
+            "cancel_wait_timeout",
+            DEFAULT_CANCEL_WAIT_TIMEOUT,
+        ) {
+            Ok(timeout) => timeout,
+            Err(error) => {
+                log(
+                    Level::Warning,
+                    format!("invalid cancel_wait_timeout: {error}"),
+                );
+                DEFAULT_CANCEL_WAIT_TIMEOUT
+            }
         }
     }
 
     fn record_counts(&self, counts: Counts) {
         for _ in 0..counts.client_parse {
-            self.control
-                .record_prepared(&self.database, PreparedEvent::ClientParse);
+            self.control.record_prepared(
+                &self.database,
+                &self.pool_user,
+                PreparedEvent::ClientParse,
+            );
         }
         for _ in 0..counts.server_parse {
-            self.control
-                .record_prepared(&self.database, PreparedEvent::ServerParse);
+            self.control.record_prepared(
+                &self.database,
+                &self.pool_user,
+                PreparedEvent::ServerParse,
+            );
         }
         for _ in 0..counts.bind {
             self.control
-                .record_prepared(&self.database, PreparedEvent::Bind);
+                .record_prepared(&self.database, &self.pool_user, PreparedEvent::Bind);
         }
     }
 
@@ -989,14 +1349,15 @@ impl Session {
         if self.flow.ready_expected == 0
             && let Some(started) = self.flow.request_started.take()
         {
-            self.control.record_query(&self.database, started.elapsed());
+            self.control
+                .record_query(&self.database, &self.pool_user, started.elapsed());
             self.cancel_binding.clear_request().await;
         }
         if status == b'I'
             && let Some(started) = self.flow.transaction_started.take()
         {
             self.control
-                .record_transaction(&self.database, started.elapsed());
+                .record_transaction(&self.database, &self.pool_user, started.elapsed());
         }
         if status == b'I' {
             self.flow.idle_transaction_started = None;
@@ -1008,7 +1369,13 @@ impl Session {
         }
 
         if self.flow.is_idle() && self.exchange.is_idle() {
-            self.detach().await?;
+            if !self.cancel_binding.cancel_in_flight().await {
+                self.detach().await?;
+            } else {
+                self.cancel_deferred_detach = true;
+            }
+        } else if self.cancel_binding.cancel_in_flight().await {
+            self.cancel_deferred_detach = true;
         }
         Ok(())
     }
@@ -1044,15 +1411,14 @@ impl Session {
                 route.pool_mode()
             )));
         }
-        self.limits = Limits::from_options(&route.options)?;
-        self.limits.query_while_waiting = {
-            let config = self
-                .runtime
-                .config
-                .read()
-                .unwrap_or_else(PoisonError::into_inner);
-            limit(&config.options, "query_timeout")?
-        };
+        let config = self
+            .runtime
+            .config
+            .read()
+            .unwrap_or_else(PoisonError::into_inner);
+        self.limits = Limits::for_login(&config, &self.login)?;
+        self.query_wait_notify = query_wait_notify(&config.options)?;
+        self.wait_notification_sent = false;
         self.pool = pool.clone();
         self.client_slot.set_state(ClientState::Waiting);
         self.checkout_started = Instant::now();
@@ -1063,7 +1429,10 @@ impl Session {
             let gate_control = control.clone();
             let checkout = async move {
                 gate_control.wait_gate(&database).await?;
-                pool.checkout(login).await
+                // The session timer starts at the frontend request, so a
+                // pool-local timeout would use a later and possibly different
+                // user deadline.
+                pool.checkout_with_timeout(login, Duration::ZERO).await
             };
             let result = tokio::select! {
                 biased;
@@ -1086,13 +1455,13 @@ impl Session {
 
     /// Session timers that apply in the current state. Each one follows the
     /// upstream rule for when it counts.
-    fn timers(&self) -> [Option<(Instant, &'static str)>; 4] {
+    fn timers(&self) -> [Option<(Instant, &'static str)>; 5] {
         let flow = &self.flow;
         let waiting_for_server = flow.ready_expected > 0;
         let client_idle = self
             .limits
             .client_idle
-            .filter(|_| !waiting_for_server && self.checkout.is_none())
+            .filter(|_| self.backend.is_none() && !waiting_for_server && self.checkout.is_none())
             .map(|limit| (self.last_client_at + limit, "client_idle_timeout"));
         let idle_transaction = self
             .limits
@@ -1104,6 +1473,12 @@ impl Session {
             (Some(limit), Some(started)) => Some((started + limit, "transaction timeout")),
             _ => None,
         };
+        let query_wait = match (self.limits.query_wait, flow.request_started) {
+            (limit, Some(started)) if self.checkout.is_some() && !limit.is_zero() => {
+                Some((started + limit, "query_wait_timeout"))
+            }
+            _ => None,
+        };
         let query_limit = if self.checkout.is_some() {
             self.limits.query_while_waiting
         } else {
@@ -1113,7 +1488,13 @@ impl Session {
             (Some(limit), Some(started)) => Some((started + limit, "query timeout")),
             _ => None,
         };
-        [client_idle, idle_transaction, transaction, query]
+        [
+            client_idle,
+            query,
+            query_wait,
+            idle_transaction,
+            transaction,
+        ]
     }
 
     fn next_deadline(&self) -> Option<Instant> {
@@ -1121,6 +1502,7 @@ impl Session {
             .iter()
             .flatten()
             .map(|(deadline, _)| *deadline)
+            .chain(self.wait_notify_deadline())
             .min()
     }
 
@@ -1132,6 +1514,36 @@ impl Session {
             .flatten()
             .find(|(deadline, _)| now > *deadline)
             .map(|(_, message)| message)
+    }
+
+    fn wait_notify_deadline(&self) -> Option<Instant> {
+        if self.checkout.is_none()
+            || self.wait_notification_sent
+            || self.query_wait_notify.is_zero()
+        {
+            return None;
+        }
+        // PgBouncer compares an integer-second age with a strict `>` check.
+        self.checkout_started.checked_add(
+            self.query_wait_notify
+                .saturating_add(Duration::from_secs(1)),
+        )
+    }
+
+    fn wait_notify_expired(&self, now: Instant) -> bool {
+        self.wait_notify_deadline()
+            .is_some_and(|deadline| now >= deadline)
+    }
+
+    fn refresh_timeouts(&mut self) -> io::Result<()> {
+        let config = self
+            .runtime
+            .config
+            .read()
+            .unwrap_or_else(PoisonError::into_inner);
+        self.limits = Limits::for_login(&config, &self.login)?;
+        self.query_wait_notify = query_wait_notify(&config.options)?;
+        Ok(())
     }
 
     async fn flush(&mut self) {
@@ -1251,4 +1663,22 @@ fn backend_closed() -> io::Error {
 
 fn protocol_error(message: &str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, message)
+}
+
+fn wait_notice() -> Bytes {
+    let mut body = Vec::new();
+    for (kind, value) in [
+        (b'S', "NOTICE"),
+        (b'C', "00000"),
+        (
+            b'M',
+            "No server connection available in postgres backend, client being queued",
+        ),
+    ] {
+        body.push(kind);
+        body.extend(value.bytes().filter(|byte| *byte != 0));
+        body.push(0);
+    }
+    body.push(0);
+    frame(b'N', &body).expect("short wait notice fits in a frame")
 }

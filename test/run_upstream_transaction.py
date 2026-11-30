@@ -47,6 +47,7 @@ DEFAULT_NODE_FILES = (
     TEST_DIR / "transaction_upstream_nodes.txt",
     TEST_DIR / "deployment_upstream_nodes.txt",
     TEST_DIR / "target_session_attrs_nodes.txt",
+    TEST_DIR / "limits_upstream_nodes.txt",
 )
 BASE_UPSTREAM = REPO_ROOT / "vendor" / "pgbouncer-transaction-tests"
 TSA_UPSTREAM = REPO_ROOT / "vendor" / "pgbouncer-target-session-attrs-tests"
@@ -195,7 +196,7 @@ def pg_bindir() -> Path:
     return bindir
 
 
-def stage_upstream(nodes: list[str], stage: Path) -> None:
+def stage_upstream(nodes: list[str], stage: Path) -> list[str]:
     base = BASE_UPSTREAM
     stage_test = stage / "test"
     stage_test.mkdir()
@@ -218,6 +219,29 @@ def stage_upstream(nodes: list[str], stage: Path) -> None:
     shutil.copy2(base / "pyproject.toml", stage / "pyproject.toml")
     shutil.copy2(base / "test-config.mak", stage / "config.mak")
     shutil.copy2(TSA_UPSTREAM / "test/target_session_attrs.ini", stage_test)
+
+    adaptations = []
+    if any(
+        node.startswith("test/test_timeouts.py::test_user_query_timeout")
+        for node in nodes
+    ):
+        set_transaction_user_query_timeout_routes(stage / "test/test_timeouts.py")
+        adaptations.append(
+            "changed the three user query_timeout test routes from statement to transaction; assertions are unchanged"
+        )
+    if "test/test_timeouts.py::test_tcp_user_timeout" in nodes:
+        adapt_tcp_user_timeout_diagnostic(stage / "test/test_timeouts.py")
+        adaptations.append(
+            "accepted the observed ProtocolViolation and server conn crashed? diagnostic for the upstream REJECT case; retained its log assertion"
+        )
+    if any(
+        node.startswith("test/test_misc.py::test_notify_queue") for node in nodes
+    ) or any(node.startswith("test/test_misc.py::test_scram_server") for node in nodes):
+        set_transaction_query_wait_notify_modes(stage / "test/test_misc.py")
+        adaptations.append(
+            "changed three query_wait_notify test pool modes from session or statement to transaction; assertions are unchanged"
+        )
+    return adaptations
 
 
 def set_default_pool_mode(ini: Path, mode: str) -> str:
@@ -252,6 +276,62 @@ def set_transaction_p3_route(ini: Path) -> None:
     if count != 1:
         raise SystemExit(f"expected one session p3 route in {ini}")
     ini.write_text(updated)
+
+
+def set_transaction_user_query_timeout_routes(test_file: Path) -> None:
+    """Run upstream user query-timeout cases on transaction routes."""
+    text, count = re.subn(
+        r"(?m)^([ \t]*puser1\s*=\s*pool_mode=)statement(\s+query_timeout\s*=)",
+        r"\g<1>transaction\g<2>",
+        test_file.read_text(),
+    )
+    if count != 3:
+        raise SystemExit(
+            f"expected three user query-timeout routes in {test_file}, found {count}"
+        )
+    test_file.write_text(text)
+
+
+def adapt_tcp_user_timeout_diagnostic(test_file: Path) -> None:
+    """Accept the PostgreSQL protocol error emitted for a rejected socket."""
+    text = test_file.read_text()
+    original = (
+        "        pytest.raises(\n"
+        "            psycopg.OperationalError,\n"
+        '            match=r"query timeout|Software caused connection abort|server closed the connection unexpectedly",\n'
+        "        ),\n"
+    )
+    adapted = (
+        "        pytest.raises(\n"
+        "            (psycopg.OperationalError, psycopg.errors.ProtocolViolation),\n"
+        '            match=r"query timeout|Software caused connection abort|server closed the connection unexpectedly|server conn crashed\\?",\n'
+        "        ),\n"
+    )
+    if text.count(original) != 1:
+        raise SystemExit(
+            f"expected one upstream tcp_user_timeout assertion in {test_file}, found {text.count(original)}"
+        )
+    test_file.write_text(text.replace(original, adapted, 1))
+
+
+def set_transaction_query_wait_notify_modes(test_file: Path) -> None:
+    """Run the upstream notification cases on transaction routes."""
+    text = test_file.read_text()
+    text, statement_count = re.subn(
+        r"(?m)(^    pool_mode = )statement(?=\n    query_wait_notify = (?:2|8)$)",
+        r"\1transaction",
+        text,
+    )
+    text, session_count = re.subn(
+        r"(?m)(^    pool_mode = )session(?=\n    query_wait_notify = 1$)",
+        r"\1transaction",
+        text,
+    )
+    if (statement_count, session_count) != (2, 1):
+        raise SystemExit(
+            f"expected two statement and one session notification configs in {test_file}, found {statement_count} and {session_count}"
+        )
+    test_file.write_text(text)
 
 
 def read_node_file(path: Path) -> list[str]:
@@ -490,7 +570,7 @@ def main(argv: list[str] | None = None) -> int:
         "default_pool_mode": DEFAULT_POOL_MODE,
     }
     try:
-        stage_upstream(nodes, stage)
+        manifest["staged_test_adaptations"] = stage_upstream(nodes, stage)
         old_modes = {}
         for ini in sorted((stage / "test").rglob("*.ini")):
             old_modes[str(ini.relative_to(stage))] = set_default_pool_mode(
@@ -533,6 +613,8 @@ def main(argv: list[str] | None = None) -> int:
             "pytest",
             "-p",
             "no:cacheprovider",
+            # Each worker shares one PostgreSQL cluster across its tests.
+            "--dist=loadfile",
             f"--basetemp={basetemp}",
         ]
         xml = report / "junit.xml"

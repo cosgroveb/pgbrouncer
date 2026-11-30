@@ -72,6 +72,21 @@ def _wait_for_pg_sleep(postgres, pid: int, timeout: float = 3.0) -> None:
     raise TimeoutError(f"PostgreSQL backend {pid} did not start pg_sleep")
 
 
+def _change_database_option(pooler, name: str, value: str) -> None:
+    config = pooler.config_path.read_text()
+    lines = config.splitlines()
+    database_prefix = f"{pooler.database} = "
+    for index, line in enumerate(lines):
+        if line.startswith(database_prefix):
+            lines[index] = f"{line} {name}={value}"
+            break
+    else:
+        raise AssertionError(f"no route for {pooler.database} in config")
+    pooler.config_path.write_text("\n".join(lines) + "\n")
+    with pooler.admin_conn() as admin:
+        admin.execute("RELOAD")
+
+
 def _wait_for_client_state(pooler, database: str, state: str, timeout: float = 3.0):
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
@@ -186,6 +201,47 @@ def test_cancel_while_waiting_for_backend_is_delivered_after_checkout(
                 assert query.result(timeout=5) == "57014"
 
 
+def test_cancel_uses_backend_pool_before_and_after_route_reload(
+    postgres, transaction_pooler
+):
+    with transaction_pooler(pool_size=1) as pooler:
+        with pooler.conn() as conn, ThreadPoolExecutor(max_workers=1) as executor:
+            conn.execute("BEGIN")
+
+            def sleep_until_canceled() -> str | None:
+                try:
+                    conn.execute("SELECT pg_sleep(5)")
+                except psycopg.Error as error:
+                    return error.sqlstate
+                return None
+
+            old_backend_pid = conn.execute("SELECT pg_backend_pid()").fetchone()[0]
+            old_query = executor.submit(sleep_until_canceled)
+            _wait_for_pg_sleep(postgres, old_backend_pid)
+
+            # Changing the connect query retires the current pool while this
+            # transaction still owns its backend. Cancellation must use that
+            # backend's capacity record after the registry creates a new pool.
+            _change_database_option(
+                pooler, "connect_query", "'SET application_name TO retired_test'"
+            )
+            conn.cancel()
+            assert old_query.result(timeout=8) == "57014"
+
+            conn.execute("ROLLBACK")
+            assert conn.execute("SELECT 1").fetchone() == (1,)
+            new_backend_pid = conn.execute("SELECT pg_backend_pid()").fetchone()[0]
+            assert new_backend_pid != old_backend_pid
+            new_query = executor.submit(sleep_until_canceled)
+            try:
+                _wait_for_pg_sleep(postgres, new_backend_pid)
+                conn.cancel()
+                assert new_query.result(timeout=8) == "57014"
+            finally:
+                if not new_query.done():
+                    conn.cancel()
+
+
 def test_cancel_connection_uses_backend_tls_and_hostname_verification(
     postgres_tls, transaction_pooler
 ):
@@ -220,12 +276,19 @@ def test_cancel_connection_uses_backend_tls_and_hostname_verification(
 
 
 def test_client_login_timeout_starts_when_socket_is_accepted(transaction_pooler):
-    with transaction_pooler(settings={"client_login_timeout": 1}) as pooler:
+    with transaction_pooler(
+        settings={"client_login_timeout": 1, "tcp_defer_accept": 0}
+    ) as pooler:
         started = time.monotonic()
         with socket.create_connection((pooler.host, pooler.port), timeout=2) as client:
-            client.setblocking(False)
+            client.settimeout(3)
             readable, _, _ = select.select([client], [], [], 3)
             assert readable
+            assert _recv_exact(client, 1) == b"E"
+            length = struct.unpack("!I", _recv_exact(client, 4))[0]
+            fields = _error_fields(_recv_exact(client, length - 4))
+            assert fields["C"] == "08P01"
+            assert fields["M"] == "client_login_timeout"
             assert client.recv(1) == b""
         assert time.monotonic() - started < 3
 
@@ -249,6 +312,11 @@ def test_client_login_timeout_covers_authentication(transaction_pooler, tmp_path
             assert _recv_exact(client, message_length - 4) == struct.pack("!I", 3)
             readable, _, _ = select.select([client], [], [], 3)
             assert readable
+            assert _recv_exact(client, 1) == b"E"
+            length = struct.unpack("!I", _recv_exact(client, 4))[0]
+            fields = _error_fields(_recv_exact(client, length - 4))
+            assert fields["C"] == "08P01"
+            assert fields["M"] == "client_login_timeout"
             assert client.recv(1) == b""
         assert time.monotonic() - started < 3
 

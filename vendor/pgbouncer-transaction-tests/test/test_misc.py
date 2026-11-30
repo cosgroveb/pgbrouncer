@@ -22,7 +22,73 @@ from .utils import (
 )
 
 
-@pytest.mark.parametrize("dbname,expected_pool_mode", [["p3x", "transaction"]])
+def test_login_notify_message_negative(bouncer):
+    """
+    Negative test for login_notify_message
+
+    Tests that NOTICE is not connection when login_notify_message is not set.
+    We are using psql here because psycopg does not seem to pick up notices that happen after
+    AuthenticationOk message and before ReadyForQuery.
+    """
+    config = f"""
+    [databases]
+    postgres = host={bouncer.pg.host} port={bouncer.pg.port}
+
+    [pgbouncer]
+    listen_addr = {bouncer.host}
+    admin_users = pgbouncer
+    auth_file = {bouncer.auth_path}
+    listen_port = {bouncer.port}
+    logfile = {bouncer.log_path}
+    pool_mode = session
+    """
+
+    with bouncer.run_with_config(config):
+        ret = bouncer.psql(
+            query="SELECT 1;", dbname="postgres", user="puser1", password="foo"
+        )
+        assert ret.stderr == b""
+        assert ret.stdout == b" ?column? \n----------\n        1\n(1 row)\n\n"
+
+
+def test_login_notify_message(bouncer):
+    """
+    Positive test for login_notify_message
+
+    Tests that NOTICE is correctly raised on connection when login_notify_message is set.
+    We are using psql here because psycopg does not seem to pick up notices that happen after
+    AuthenticationOk message and before ReadyForQuery.
+    """
+    config = f"""
+    [databases]
+    postgres = host={bouncer.pg.host} port={bouncer.pg.port}
+
+    [pgbouncer]
+    listen_addr = {bouncer.host}
+    admin_users = pgbouncer
+    auth_file = {bouncer.auth_path}
+    listen_port = {bouncer.port}
+    logfile = {bouncer.log_path}
+    pool_mode = session
+    login_notify_message = You are now connected to pgbouncer
+    """
+
+    with bouncer.run_with_config(config):
+        ret = bouncer.psql(
+            query="SELECT 1;", dbname="postgres", user="puser1", password="foo"
+        )
+        assert ret.stderr == b"NOTICE:  You are now connected to pgbouncer\n"
+        assert ret.stdout == b" ?column? \n----------\n        1\n(1 row)\n\n"
+
+
+@pytest.mark.parametrize(
+    "dbname,expected_pool_mode",
+    [
+        ["p6", "statement"],
+        ["p3", "session"],
+        ["p3x", "transaction"],
+    ],
+)
 def test_parameter_status(bouncer, dbname, expected_pool_mode):
     """
     Test that parameter_status messages `pgbouncer.version`, `pgbouncer.max_prepared_statements`
@@ -42,6 +108,162 @@ def test_parameter_status(bouncer, dbname, expected_pool_mode):
         conn.pgconn.parameter_status(b"pgbouncer.pool_mode").decode()
         == expected_pool_mode
     )
+
+
+@pytest.mark.parametrize(
+    "test_auth_type", ["trust"] if WINDOWS else ["trust", "scram-sha-256"]
+)
+@pytest.mark.skipif("not PG_SUPPORTS_SCRAM")
+def test_scram_server(bouncer, test_auth_type):
+    """
+    Test that query_wait_notify setting plays nicely with scram-sha-256 authentication.
+
+    Please note that this test does not work when using scram-sha-256 test_auth_type on
+    windows. This is because windows does not allow socket connections which would allow
+    connection to the admin console to reload without a password.
+    """
+    config = f"""
+    [databases]
+    p6 = port=6666 host=127.0.0.1 dbname=p6 user=scramuser1 password=foo max_db_connections=0
+    postgres = host={bouncer.pg.host} port={bouncer.pg.port}
+
+    [pgbouncer]
+    listen_addr = {bouncer.host}
+    admin_users = pgbouncer
+    auth_type = {test_auth_type}
+    auth_file = {bouncer.auth_path}
+    listen_port = {bouncer.port}
+    logfile = {bouncer.log_path}
+    pool_mode = session
+    query_wait_notify = 1
+
+    [users]
+    puser1 = max_user_connections = 1
+    """
+    # good password from ini
+    with (
+        bouncer.run_with_config(config),
+        pytest.raises(psycopg.errors.ConnectionTimeout),
+    ):
+        if test_auth_type == "trust":
+            bouncer.test(dbname="p6")
+        else:
+            bouncer.test(dbname="p6", password="foo", user="scramuser1")
+
+
+async def test_notify_queue_negative(bouncer):
+    """
+    Test that wait notification will not occur when query_wait_notify
+    is set to longer than the client will be waiting in the queue for.
+    """
+    config = f"""
+    [databases]
+    postgres = host={bouncer.pg.host} port={bouncer.pg.port}
+
+    [pgbouncer]
+    listen_addr = {bouncer.host}
+    admin_users = pgbouncer
+    auth_type = trust
+    auth_file = {bouncer.auth_path}
+    listen_port = {bouncer.port}
+    logfile = {bouncer.log_path}
+    pool_mode = statement
+    query_wait_notify = 8
+
+    [users]
+    puser1 = max_user_connections=1
+    """
+    notices_received = []
+
+    def log_notice(diag):
+        notices_received.append(diag.message_primary)
+
+    with bouncer.run_with_config(config):
+        sleep_future = bouncer.asql(
+            "SELECT pg_sleep(6)", dbname="postgres", user="puser1"
+        )
+        _, sleep_future = await asyncio.wait([sleep_future], timeout=1)
+
+        conn_2: psycopg.AsyncConnection = await bouncer.aconn(
+            dbname="postgres", user="puser1"
+        )
+        conn_2.add_notice_handler(log_notice)
+        curr = await conn_2.execute("select 1;")
+        await curr.fetchall()
+
+        assert len(notices_received) == 0
+
+        sleep_future = bouncer.asql(
+            "SELECT pg_sleep(6)", dbname="postgres", user="puser1"
+        )
+        _, sleep_future = await asyncio.wait([sleep_future], timeout=1)
+
+        curr = await conn_2.execute("select 1;")
+        await curr.fetchall()
+        assert len(notices_received) == 0
+
+        await conn_2.close()
+
+
+async def test_notify_queue(bouncer):
+    """
+    Test that client is notified when they are waiting for longer
+    than query_wait_notify seconds. Also tests that the notification
+    is correctly sent if they are waiting in a second time during the
+    same connection.
+    """
+    config = f"""
+    [databases]
+    postgres = host={bouncer.pg.host} port={bouncer.pg.port}
+
+    [pgbouncer]
+    listen_addr = {bouncer.host}
+    admin_users = pgbouncer
+    auth_type = trust
+    auth_file = {bouncer.auth_path}
+    listen_port = {bouncer.port}
+    logfile = {bouncer.log_path}
+    pool_mode = statement
+    query_wait_notify = 2
+
+    [users]
+    puser1 = max_user_connections=1
+    """
+    notices_received = []
+
+    def log_notice(diag):
+        notices_received.append(diag.message_primary)
+
+    with bouncer.run_with_config(config):
+        sleep_future = bouncer.asql(
+            "SELECT pg_sleep(6)", dbname="postgres", user="puser1"
+        )
+        _, sleep_future = await asyncio.wait([sleep_future], timeout=1)
+
+        conn_2: psycopg.AsyncConnection = await bouncer.aconn(
+            dbname="postgres", user="puser1"
+        )
+        conn_2.add_notice_handler(log_notice)
+        curr = await conn_2.execute("select 1;")
+        await curr.fetchall()
+
+        assert len(notices_received) == 1
+        expected_message = (
+            "No server connection available in postgres backend, client being queued"
+        )
+        assert expected_message == notices_received[0]
+
+        sleep_future = bouncer.asql(
+            "SELECT pg_sleep(6)", dbname="postgres", user="puser1"
+        )
+        _, sleep_future = await asyncio.wait([sleep_future], timeout=1)
+
+        curr = await conn_2.execute("select 1;")
+        await curr.fetchall()
+        assert len(notices_received) == 2
+        assert expected_message == notices_received[1]
+
+        await conn_2.close()
 
 
 @pytest.mark.skipif("not LINUX", reason="socat proxy only available on linux")
@@ -231,6 +453,31 @@ def test_server_check_query(pg, bouncer):
     pg.configure(config="log_statement = 'none'")
 
 
+def test_connect_query(bouncer):
+    # The p8 database definition in test.ini has some GUC settings
+    # in connect_query.  Check that they get set.  (The particular
+    # settings don't matter; just use some that are easy to set
+    # and read.)
+
+    assert bouncer.sql_value("show enable_seqscan", dbname="p8") == "off"
+    assert bouncer.sql_value("show enable_nestloop", dbname="p8") == "off"
+
+
+def test_fast_close(bouncer):
+    with bouncer.cur(dbname="p3") as cur:
+        cur.execute("select 1")
+        bouncer.admin("set server_fast_close = 1")
+        with bouncer.log_contains(r"closing because: database configuration changed"):
+            bouncer.admin("reconnect p3")
+            time.sleep(1)
+
+            with pytest.raises(
+                psycopg.OperationalError,
+                match=r"database configuration changed|server closed the connection unexpectedly|Software caused connection abort",
+            ):
+                cur.execute("select 1")
+
+
 def test_track_extra_parameters(bouncer):
     # Test that the default hardcoded list of tracked parameters are cached
     # per client.
@@ -295,6 +542,33 @@ def test_track_extra_parameters(bouncer):
             )
 
 
+async def test_wait_close(bouncer):
+    with bouncer.cur(dbname="p3") as cur:
+        cur.execute("select 1")
+        await bouncer.aadmin("reconnect p3")
+        wait_close_task = bouncer.aadmin("wait_close p3")
+
+        # We wait for 1 second to show that wait_close continues unless the
+        # connection is closed.
+        done, pending = await asyncio.wait([wait_close_task], timeout=1)
+        assert done == set()
+        assert pending == {wait_close_task}
+    await wait_close_task
+
+
+def test_auto_database(bouncer):
+    with bouncer.ini_path.open() as f:
+        original = f.read()
+    with bouncer.ini_path.open("w") as f:
+        # uncomment the auto-database line
+        f.write(re.sub(r"^;\*", "*", original, flags=re.MULTILINE))
+
+    bouncer.admin("reload")
+    with bouncer.log_contains(r"registered new auto-database"):
+        # p7 is not defined in test.ini
+        bouncer.test(dbname="p7")
+
+
 # This test checks database specifications with host lists.  The way
 # we test this here is to have a host list containing an IPv4 and an
 # IPv6 representation of localhost, and then we check the log that
@@ -342,6 +616,219 @@ def _read_message(stream):
     message_type = stream.read(1)
     message_length = struct.unpack("!I", stream.read(4))[0]
     return message_type, stream.read(message_length - 4)
+
+
+@pytest.mark.parametrize("database", [b"p0", b"nonexistent_db"])
+def test_second_startup_message_rejected(bouncer, database):
+    # An unknown database doesn't get a pool, which used to let a second
+    # StartupMessage through and switch identity mid-authentication.
+    bouncer.admin("set auth_type = md5")
+
+    with socket.create_connection((bouncer.host, bouncer.port)) as sock:
+        sock.sendall(_startup_packet(b"puser1", database))
+        with sock.makefile("rb") as stream:
+            message_type, _ = _read_message(stream)
+            assert message_type == b"R"
+
+            with bouncer.log_contains("client re-sent startup pkt"):
+                sock.sendall(_startup_packet(b"pgbouncer", b"pgbouncer"))
+                message_type, message = _read_message(stream)
+            assert message_type == b"E"
+            assert b"client re-sent startup pkt" in message
+
+
+def test_protocol_extension_negotiation(bouncer):
+    protocol_version = 0x30000
+    extension = b"_pq_.test_protocol_negotiation"
+    parameters = (
+        b"\0".join(
+            (
+                b"user",
+                b"puser1",
+                b"database",
+                b"p0",
+                extension,
+                b"",
+                b"",
+            )
+        )
+        + b"\0"
+    )
+    message_type, message = _send_startup_message(bouncer, parameters)
+
+    assert message_type == b"v"
+    negotiated_version, extension_count = struct.unpack("!II", message[:8])
+    assert negotiated_version == protocol_version
+    assert extension_count == 1
+    assert message[8:] == extension + b"\0"
+
+    parameters = (
+        b"\0".join(
+            (
+                b"user",
+                b"puser1",
+                extension,
+                b"",
+                b"unsupported",
+                b"value",
+                b"",
+            )
+        )
+        + b"\0"
+    )
+    message_type, message = _send_startup_message(bouncer, parameters)
+
+    assert message_type == b"E"
+    assert b"unsupported startup parameter: unsupported\0" in message
+
+
+def test_options_startup_param(bouncer):
+    assert (
+        bouncer.sql_value("SHOW datestyle", options="  -c    datestyle=German,\\ YMD")
+        == "German, YMD"
+    )
+
+    assert (
+        bouncer.sql_value(
+            "SHOW datestyle",
+            options="-c timezone=Europe/Lisbon  -c    datestyle=German,\\ YMD",
+        )
+        == "German, YMD"
+    )
+
+    assert (
+        bouncer.sql_value(
+            "SHOW timezone",
+            options="-c timezone=Europe/Lisbon  -c    datestyle=German,\\ YMD",
+        )
+        == "Europe/Lisbon"
+    )
+
+    assert (
+        bouncer.sql_value(
+            "SHOW timezone",
+            options="-ctimezone=Europe/Lisbon  -cdatestyle=German,\\ YMD",
+        )
+        == "Europe/Lisbon"
+    )
+
+    assert (
+        bouncer.sql_value(
+            "SHOW timezone",
+            options="--timezone=Europe/Lisbon  --datestyle=German,\\ YMD",
+        )
+        == "Europe/Lisbon"
+    )
+
+    assert (
+        bouncer.sql_value(
+            "SHOW timezone",
+            options="-c t\\imezone=\\E\\u\\r\\o\\pe/Lisbon  -c    dat\\estyle\\=\\Ge\\rman,\\ YMD",
+        )
+        == "Europe/Lisbon"
+    )
+
+    # extra_float_digits is in ignore_startup_parameters so setting it has no
+    # effect, and the default of 1 will still be used.
+    assert (
+        bouncer.sql_value("SHOW extra_float_digits", options="-c extra_float_digits=2")
+        == "1"
+    )
+
+    with pytest.raises(
+        psycopg.OperationalError,
+        match="unsupported options startup parameter: only '-c config=val' and '--config=val' are allowed",
+    ):
+        bouncer.test(options="-d")
+
+    with pytest.raises(
+        psycopg.OperationalError,
+        match="unsupported options startup parameter: only '-c config=val' and '--config=val' are allowed",
+    ):
+        bouncer.test(options="-c timezone")
+
+    with pytest.raises(
+        psycopg.OperationalError,
+        match="unsupported startup parameter in options: enable_seqscan",
+    ):
+        bouncer.test(options="-c enable_seqscan=false")
+
+    # An option with an empty parameter name should be rejected.
+    with pytest.raises(
+        psycopg.OperationalError,
+        match="unsupported startup parameter in options:",
+    ):
+        bouncer.test(options="-c=")
+
+    bouncer.admin("set ignore_startup_parameters = options")
+    # Unsupported values should be ignored, so it shouldn't error but it should
+    # have its default value instead.
+    assert (
+        bouncer.sql_value(
+            "SHOW enable_seqscan",
+            options="-c enable_seqscan=false",
+        )
+        == "on"
+    )
+
+    # Even though we have options in ignore_startup_parameters, we still parse
+    # and configure any values in it that we support
+    assert (
+        bouncer.sql_value(
+            "SHOW timezone",
+            options="-ctimezone=Europe/Lisbon  -cdatestyle=German,\\ YMD",
+        )
+        == "Europe/Lisbon"
+    )
+
+    # The empty-parameter-name case must also not hang when "options" is in
+    # ignore_startup_parameters; here it is simply ignored rather than rejected.
+    bouncer.test(options="-c=")
+
+
+def test_ignore_tracked_startup_parameter(bouncer):
+    """A parameter listed in ignore_startup_parameters is ignored, even if it's
+    one that PgBouncer tracks by default."""
+    default = bouncer.sql_value("SHOW search_path")
+    assert bouncer.sql_value("SHOW search_path", options="-c search_path=foo") == "foo"
+
+    bouncer.admin("set ignore_startup_parameters = search_path")
+    assert (
+        bouncer.sql_value("SHOW search_path", options="-c search_path=foo") == default
+    )
+
+
+def test_startup_message_larger_than_pktbuf(bouncer):
+    long_string = "1" * PKT_BUF_SIZE
+    bouncer.test(options=f"-c extra_float_digits={long_string}")
+
+
+def test_empty_application_name(bouncer):
+    with bouncer.cur(dbname="p1", application_name="") as cur:
+        assert cur.execute("SHOW application_name").fetchone()[0] == ""
+        cur.execute("SET application_name = test")
+        assert cur.execute("SHOW application_name").fetchone()[0] == "test"
+
+    with bouncer.cur(dbname="p1", application_name="") as cur:
+        assert cur.execute("SHOW application_name").fetchone()[0] == ""
+        cur.execute("SET application_name = test")
+        assert cur.execute("SHOW application_name").fetchone()[0] == "test"
+
+
+def test_equivalent_startup_param(bouncer):
+    bouncer.admin("set verbose=2")
+
+    canonical_expected_times = 1 if PG_MAJOR_VERSION >= 14 else 0
+    with (
+        bouncer.cur(options="-c DateStyle=ISO") as cur,
+        bouncer.log_contains("varcache_apply: .*SET DateStyle='ISO'", times=1),
+        bouncer.log_contains(
+            "varcache_set_canonical: setting DateStyle to its canonical version ISO -> ISO, MDY",
+            times=canonical_expected_times,
+        ),
+    ):
+        cur.execute("SELECT 1")
+        cur.execute("SELECT 1")
 
 
 @pytest.mark.skipif(
@@ -397,6 +884,34 @@ async def test_repeated_sigterm(bouncer):
 
         # Second sigterm should cause fast exit
         bouncer.sigterm()
+        await bouncer.wait_for_exit()
+        with pytest.raises(
+            psycopg.OperationalError,
+            match="database removed|server closed the connection unexpectedly",
+        ):
+            cur.execute("SELECT 1")
+        assert not bouncer.running()
+
+
+@pytest.mark.skipif("WINDOWS", reason="Windows doesn't support sending SIGINT")
+async def test_repeated_sigint(bouncer):
+    bouncer.admin(f"set pool_mode=session")
+    with bouncer.cur() as cur:
+        cur.execute("SELECT 1")
+        bouncer.sigint()
+
+        # Single sigint should wait for servers to be released
+        await asyncio.sleep(1)
+        cur.execute("SELECT 1")
+        assert bouncer.running()
+
+        # But new clients should be rejected, because we stopped listening for
+        # new connections.
+        with pytest.raises(psycopg.OperationalError, match="Connection refused"):
+            bouncer.test()
+
+        # Second sigint should cause fast exit
+        bouncer.sigint()
         await bouncer.wait_for_exit()
         with pytest.raises(
             psycopg.OperationalError,
@@ -554,6 +1069,55 @@ def test_sigusr2_during_shutdown(bouncer):
             with bouncer.log_contains(r"got SIGUSR2 while shutting down, ignoring"):
                 bouncer.sigusr2()
                 time.sleep(1)
+
+
+def test_issue_1104(bouncer):
+    # regression test for GitHub issue #1104 [PgCredentials objects are freed incorrectly]
+
+    for i in range(1, 15):
+        config = """
+            [databases]
+        """
+
+        for j in range(1, 10 * i):
+            config += f"""
+                testdb_{i}_{j} = host={bouncer.pg.host} port={bouncer.pg.port} user=dummy_user_{i}_{j}
+            """
+
+        config += f"""
+            [pgbouncer]
+            listen_addr = {bouncer.host}
+            listen_port = {bouncer.port}
+
+            auth_type = trust
+            auth_file = {bouncer.auth_path}
+
+            admin_users = pgbouncer
+
+            logfile = {bouncer.log_path}
+        """
+
+        with bouncer.run_with_config(config):
+            bouncer.admin("RELOAD")
+
+
+async def test_server_login_large_packets(bouncer):
+    """Test that server login works when packets exceed the small pkt_buf.
+
+    This tests the fix for handling large packets during server login phase
+    (handle_server_startup). By shrinking pkt_buf to a tiny value, normal
+    server login packets like ParameterStatus exceed the buffer and trigger
+    dynamic packet buffering.
+
+    pkt_buf is CF_NO_RELOAD, so it can only be changed by restarting pgbouncer
+    rather than with a RELOAD.
+    """
+    bouncer.write_ini("pkt_buf = 75")
+    await bouncer.restart()
+
+    # Simply connecting exercises the server login path: the server sends
+    # ParameterStatus, BackendKeyData, ReadyForQuery etc.
+    bouncer.test()
 
 
 async def test_unreported_param_startup(bouncer):

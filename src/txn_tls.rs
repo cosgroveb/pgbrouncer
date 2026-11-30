@@ -17,6 +17,7 @@ use tokio::net::TcpStream;
 use tokio_openssl::SslStream;
 use zeroize::Zeroize;
 
+use crate::tcp_socket_options::TcpSocketOptions;
 use crate::transaction::BoxStream;
 use crate::txn_config::Route;
 
@@ -232,8 +233,12 @@ pub async fn connect_tcp(
     address: SocketAddr,
     tls_server_name: &str,
     route: &Route,
+    connected: &mut bool,
 ) -> io::Result<(BoxStream, SocketAddr, SocketAddr)> {
+    *connected = false;
     let mut stream = TcpStream::connect(address).await?;
+    *connected = true;
+    TcpSocketOptions::from_options(&route.options)?.apply_stream(&stream)?;
     stream.set_nodelay(true)?;
     let peer_addr = stream.peer_addr()?;
     let local_addr = stream.local_addr()?;

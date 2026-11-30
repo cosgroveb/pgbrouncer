@@ -1,5 +1,8 @@
 import time
 from concurrent.futures import ThreadPoolExecutor
+import socket
+import struct
+from threading import Event
 
 import psycopg
 import pytest
@@ -117,6 +120,153 @@ def test_idle_backend_expires_without_a_checkout(transaction_pooler, postgres):
             postgres.wait_backend_exit(first)
             (second,) = client.execute("SELECT pg_backend_pid()").fetchone()
             assert first != second
+
+
+def _change_timer(pooler, operation, setting, initial, changed):
+    if operation == "SET":
+        with pooler.admin_conn() as admin:
+            admin.execute(f"SET {setting} = {changed}")
+        return
+
+    config = pooler.config_path.read_text()
+    old = f"{setting} = {initial}\n"
+    assert old in config
+    pooler.config_path.write_text(config.replace(old, f"{setting} = {changed}\n", 1))
+    with pooler.admin_conn() as admin:
+        admin.execute("RELOAD")
+
+
+@pytest.mark.parametrize("operation", ["SET", "RELOAD"])
+@pytest.mark.parametrize(
+    ("setting", "initial", "changed"),
+    [
+        ("server_lifetime", 60, 61),
+        ("server_idle_timeout", 60, 61),
+        ("server_check_delay", 30, 31),
+        ("server_connect_timeout", 15, 16),
+        ("query_wait_timeout", 30, 31),
+    ],
+)
+def test_live_timer_change_keeps_healthy_backend_pid(
+    transaction_pooler, operation, setting, initial, changed
+):
+    with transaction_pooler(settings={setting: initial}) as pooler:
+        with pooler.conn() as client:
+            (pid,) = client.execute("SELECT pg_backend_pid()").fetchone()
+
+        _change_timer(pooler, operation, setting, initial, changed)
+
+        with pooler.conn() as client:
+            assert client.execute("SELECT pg_backend_pid()").fetchone() == (pid,)
+
+
+@pytest.mark.parametrize("operation", ["SET", "RELOAD"])
+@pytest.mark.parametrize("setting", ["server_idle_timeout", "server_lifetime"])
+def test_shorter_server_timer_reaps_existing_backend(
+    transaction_pooler, postgres, operation, setting
+):
+    with transaction_pooler(
+        settings={"server_idle_timeout": 60, "server_lifetime": 60}
+    ) as pooler:
+        with pooler.conn() as client:
+            (pid,) = client.execute("SELECT pg_backend_pid()").fetchone()
+        time.sleep(1.2)
+
+        _change_timer(pooler, operation, setting, 60, 1)
+
+        postgres.wait_backend_exit(pid)
+
+
+@pytest.mark.parametrize("operation", ["SET", "RELOAD"])
+def test_query_wait_timeout_preserves_waiting_request_deadline(
+    transaction_pooler, operation
+):
+    with transaction_pooler(pool_size=1, settings={"query_wait_timeout": 10}) as pooler:
+        with (
+            pooler.conn() as holder,
+            pooler.conn() as waiter,
+            ThreadPoolExecutor(max_workers=1) as executor,
+        ):
+            holder.execute("BEGIN")
+            started = Event()
+
+            def run_query():
+                started.set()
+                try:
+                    waiter.execute("SELECT 1")
+                except psycopg.Error as error:
+                    return error.sqlstate, error.diag.message_primary
+                return None
+
+            query = executor.submit(run_query)
+            assert started.wait(timeout=1)
+
+            deadline = time.monotonic() + 3
+            while time.monotonic() < deadline:
+                with pooler.admin_conn(row_factory=dict_row) as admin:
+                    pools = admin.execute("SHOW POOLS").fetchall()
+                if any(
+                    row["database"] == pooler.database and row["cl_waiting"] == 1
+                    for row in pools
+                ):
+                    break
+                time.sleep(0.02)
+            else:
+                raise TimeoutError("query did not wait for the held backend")
+
+            time.sleep(0.65)
+            _change_timer(pooler, operation, "query_wait_timeout", 10, 1)
+            try:
+                outcome = query.result(timeout=0.7)
+            finally:
+                if not query.done():
+                    waiter.cancel()
+                holder.execute("COMMIT")
+
+            assert outcome == ("08P01", "query_wait_timeout")
+
+
+def test_server_connect_timeout_change_applies_to_inflight_login(transaction_pooler):
+    with socket.create_server(("127.0.0.1", 0)) as backend:
+        backend.settimeout(4)
+        with transaction_pooler(
+            server_ports=backend.getsockname()[1],
+            settings={
+                "client_login_timeout": 10,
+                "server_connect_timeout": 10,
+            },
+            wait_ready=False,
+        ) as pooler:
+            with socket.create_connection(
+                (pooler.host, pooler.port), timeout=3
+            ) as client:
+                parameters = (
+                    f"user\0{pooler.user}\0database\0{pooler.database}\0\0"
+                ).encode()
+                startup_body = struct.pack("!I", 196608) + parameters
+                client.sendall(struct.pack("!I", len(startup_body) + 4) + startup_body)
+                server, _ = backend.accept()
+                with server, pooler.admin_conn() as admin:
+                    server.settimeout(3)
+                    admin.execute("SET server_connect_timeout=1")
+                    while server.recv(4096):
+                        pass
+
+
+@pytest.mark.parametrize("pool_size", [0, 1])
+def test_min_pool_reuses_healthy_backend_past_idle_timeout(
+    transaction_pooler, pool_size
+):
+    with transaction_pooler(
+        pool_size=pool_size,
+        settings={"min_pool_size": 1, "server_idle_timeout": 0.1},
+    ) as pooler:
+        with pooler.conn() as client:
+            (pid,) = client.execute("SELECT pg_backend_pid()").fetchone()
+        time.sleep(0.3)
+
+        with pooler.conn() as client:
+            assert client.execute("SELECT pg_backend_pid()").fetchone() == (pid,)
 
 
 def test_lifetime_allows_active_transaction_to_finish(transaction_pooler, postgres):

@@ -15,7 +15,6 @@ use std::sync::{Arc, Mutex, MutexGuard, RwLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde::Deserialize;
-use tokio::sync::Semaphore;
 
 const MAX_INCLUDE_DEPTH: usize = 10;
 const DEFAULT_LISTEN_ADDR: &str = "127.0.0.1";
@@ -29,7 +28,56 @@ const DEFAULT_BACKEND_HOST: &str = "/tmp";
 const DEFAULT_BACKEND_PORT: u16 = 5432;
 const DEFAULT_SERVER_LOGIN_RETRY: Duration = Duration::from_secs(15);
 const DEFAULT_CLIENT_LOGIN_TIMEOUT: Duration = Duration::from_secs(60);
-const DEFAULT_SERVER_CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
+#[derive(Clone, Copy)]
+enum LimitKind {
+    Count,
+    Seconds,
+    Boolean,
+    ScramIterations,
+}
+
+// File loading, SHOW CONFIG and console SET use the same units and defaults.
+const LIMIT_SETTINGS: &[(&str, &str, LimitKind)] = &[
+    ("autodb_idle_timeout", "3600", LimitKind::Seconds),
+    ("cancel_wait_timeout", "10", LimitKind::Seconds),
+    ("client_idle_timeout", "0", LimitKind::Seconds),
+    ("client_login_timeout", "60", LimitKind::Seconds),
+    ("default_pool_size", "20", LimitKind::Count),
+    ("dns_max_ttl", "15", LimitKind::Seconds),
+    ("dns_nxdomain_ttl", "15", LimitKind::Seconds),
+    ("dns_zone_check_period", "0", LimitKind::Seconds),
+    ("idle_transaction_timeout", "0", LimitKind::Seconds),
+    ("listen_backlog", "128", LimitKind::Count),
+    ("max_client_conn", "100", LimitKind::Count),
+    ("max_db_client_connections", "0", LimitKind::Count),
+    ("max_db_connections", "0", LimitKind::Count),
+    ("max_user_client_connections", "0", LimitKind::Count),
+    ("max_user_connections", "0", LimitKind::Count),
+    ("min_pool_size", "0", LimitKind::Count),
+    ("pool_idle_timeout", "0", LimitKind::Seconds),
+    ("query_timeout", "0", LimitKind::Seconds),
+    ("query_wait_notify", "5", LimitKind::Count),
+    ("query_wait_timeout", "120", LimitKind::Seconds),
+    ("reserve_pool_size", "0", LimitKind::Count),
+    ("reserve_pool_timeout", "5", LimitKind::Seconds),
+    ("scram_iterations", "4096", LimitKind::ScramIterations),
+    ("server_check_delay", "30", LimitKind::Seconds),
+    ("server_connect_timeout", "15", LimitKind::Seconds),
+    ("server_idle_timeout", "600", LimitKind::Seconds),
+    ("server_lifetime", "3600", LimitKind::Seconds),
+    ("server_login_retry", "15", LimitKind::Seconds),
+    (
+        "tcp_defer_accept",
+        if cfg!(target_os = "linux") { "1" } else { "0" },
+        LimitKind::Boolean,
+    ),
+    ("tcp_keepalive", "1", LimitKind::Boolean),
+    ("tcp_keepcnt", "0", LimitKind::Count),
+    ("tcp_keepidle", "0", LimitKind::Count),
+    ("tcp_keepintvl", "0", LimitKind::Count),
+    ("tcp_user_timeout", "0", LimitKind::Count),
+    ("transaction_timeout", "0", LimitKind::Seconds),
+];
 const POOL_MODES: &[&str] = &["session", "transaction", "statement"];
 const PATH_SETTINGS: &[&str] = &[
     "logfile",
@@ -55,18 +103,11 @@ const POOL_SETTINGS: &[&str] = &[
     "application_name",
     "client_encoding",
     "connect_query",
-    "dns_max_ttl",
-    "dns_nxdomain_ttl",
     "datestyle",
     "ignore_startup_parameters",
     "load_balance_hosts",
     "pool_mode",
-    "query_wait_timeout",
-    "server_check_delay",
     "server_check_query",
-    "server_connect_timeout",
-    "server_idle_timeout",
-    "server_lifetime",
     "server_reset_query",
     "server_reset_query_always",
     "server_tls13_ciphers",
@@ -285,14 +326,22 @@ pub enum TargetSessionAttrs {
     Standby,
 }
 
-/// A loaded trust rule from `auth_hba_file`.
+/// A loaded rule from `auth_hba_file`.
 #[derive(Clone, Debug)]
 pub struct AuthHbaRule {
     connection: HbaConnection,
     databases: Vec<String>,
     users: Vec<String>,
     address: Option<HbaAddress>,
-    trust: bool,
+    method: AuthHbaMethod,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum AuthHbaMethod {
+    Reject,
+    Trust,
+    Md5,
+    Scram,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -305,6 +354,17 @@ enum HbaConnection {
 enum HbaAddress {
     Any,
     Network { address: IpAddr, prefix: u8 },
+}
+
+/// Effective limits for one pool. Server caps also apply across pools.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct BackendLimits {
+    pub reserve_pool_size: usize,
+    pub min_pool_size: usize,
+    pub max_db_connections: usize,
+    pub max_user_connections: usize,
+    pub reserve_pool_timeout: Duration,
+    pub forced_user: bool,
 }
 
 /// Backend settings for one client database and user.
@@ -321,6 +381,7 @@ pub struct Route {
     pub target_session_attrs: TargetSessionAttrs,
     pub server_tls: Arc<crate::txn_tls::ServerTlsConfig>,
     pub pool_size: usize,
+    pub limits: BackendLimits,
     /// Minimum time between backend login attempts after a failure.
     pub server_login_retry: Duration,
     pub options: HashMap<String, String>,
@@ -335,17 +396,9 @@ impl Route {
     }
 
     /// Returns whether an existing pool can keep its backend and route state.
-    /// Pool capacity and client-only settings can change in place. Backend
-    /// identity and settings used by the pool require old connections to retire.
+    /// Pool capacity, timer, and client-only settings can change in place.
+    /// Backend identity and other pool settings require old connections to retire.
     pub fn same_pool_configuration(&self, other: &Self) -> bool {
-        fn pool_options(options: &HashMap<String, String>) -> HashMap<&str, &str> {
-            options
-                .iter()
-                .filter(|(key, _)| POOL_SETTINGS.contains(&key.as_str()))
-                .map(|(key, value)| (key.as_str(), value.as_str()))
-                .collect()
-        }
-
         self.name == other.name
             && self.host == other.host
             && self.database == other.database
@@ -356,7 +409,9 @@ impl Route {
             && self.load_balance_hosts == other.load_balance_hosts
             && self.target_session_attrs == other.target_session_attrs
             && self.server_tls.fingerprint() == other.server_tls.fingerprint()
-            && pool_options(&self.options) == pool_options(&other.options)
+            && POOL_SETTINGS
+                .iter()
+                .all(|&key| self.options.get(key) == other.options.get(key))
     }
 }
 
@@ -428,6 +483,22 @@ impl TxnConfig {
         }
     }
 
+    /// Maximum number of pending connections on each listening socket.
+    pub fn listen_backlog(&self) -> io::Result<u32> {
+        self.options.get("listen_backlog").map_or(Ok(128), |value| {
+            Ok(connection_count(value, "listen_backlog")? as u32)
+        })
+    }
+
+    pub fn user_list_contains(&self, setting: &str, login: &str) -> bool {
+        !login.is_empty()
+            && self.options.get(setting).is_some_and(|users| {
+                users
+                    .split(|c: char| c == ',' || c.is_ascii_whitespace())
+                    .any(|user| user == login)
+            })
+    }
+
     /// The directory for the Unix socket, or `None` when it is disabled.
     pub fn unix_socket_dir(&self) -> Option<PathBuf> {
         match self.options.get("unix_socket_dir") {
@@ -455,9 +526,38 @@ impl TxnConfig {
     /// Maximum number of accepted client connections.
     pub fn max_client_conn(&self) -> io::Result<usize> {
         match self.options.get("max_client_conn") {
-            Some(value) => positive_pool_size(value, "max_client_conn"),
+            Some(value) => connection_count(value, "max_client_conn"),
             None => Ok(DEFAULT_MAX_CLIENT_CONN),
         }
+    }
+
+    /// Each frontend is charged to its logical database and submitted login user.
+    pub fn client_limits(&self, database: &str, login_user: &str) -> io::Result<(usize, usize)> {
+        let db = if database == "pgbouncer" {
+            None
+        } else {
+            self.databases
+                .get(database)
+                .or_else(|| self.databases.get("*"))
+        };
+        Ok((
+            self.effective_cap(db, "max_db_client_connections")?,
+            self.effective_cap(self.users.get(login_user), "max_user_client_connections")?,
+        ))
+    }
+
+    pub(crate) fn effective_cap(
+        &self,
+        scoped: Option<&HashMap<String, String>>,
+        name: &str,
+    ) -> io::Result<usize> {
+        if let Some(value) = scoped.and_then(|options| options.get(name)) {
+            let count = connection_count(value, name)?;
+            if count != 0 {
+                return Ok(count);
+            }
+        }
+        option_count(&self.options, name)
     }
 
     /// Maximum time allowed for a client to finish startup and authentication.
@@ -477,20 +577,29 @@ impl TxnConfig {
             .unwrap_or(false)
     }
 
-    /// Returns whether the loaded HBA file permits trust authentication for a
-    /// database and user over the supplied client address.
+    /// Returns the first matching authentication method from the HBA file.
     ///
     /// `None` represents a Unix socket and only matches `local` rules.
+    pub(crate) fn auth_hba_method(
+        &self,
+        database: &str,
+        user: &str,
+        remote_ip: Option<IpAddr>,
+    ) -> Option<AuthHbaMethod> {
+        self.auth_hba
+            .iter()
+            .find(|rule| rule.matches(database, user, remote_ip))
+            .map(|rule| rule.method)
+    }
+
+    #[cfg(test)]
     pub fn local_trust_allowed(
         &self,
         database: &str,
         user: &str,
         remote_ip: Option<IpAddr>,
     ) -> bool {
-        self.auth_hba
-            .iter()
-            .find(|rule| rule.matches(database, user, remote_ip))
-            .is_some_and(|rule| rule.trust)
+        self.auth_hba_method(database, user, remote_ip) == Some(AuthHbaMethod::Trust)
     }
 
     pub fn logfile(&self) -> Option<PathBuf> {
@@ -513,12 +622,16 @@ impl TxnConfig {
     /// client's user is used. `[users]` settings are looked up by that backend
     /// user and override `[databases]`, which override `[pgbouncer]`.
     pub fn route(&self, database: &str, user: &str) -> io::Result<Route> {
-        let db = self.databases.get(database).ok_or_else(|| {
-            io::Error::new(
-                io::ErrorKind::NotFound,
-                format!("no such database: {database}"),
-            )
-        })?;
+        let db = self
+            .databases
+            .get(database)
+            .or_else(|| self.databases.get("*"))
+            .ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::NotFound,
+                    format!("no such database: {database}"),
+                )
+            })?;
         let backend_user = db.get("user").map_or(user, String::as_str);
         let user_settings = self.users.get(backend_user);
 
@@ -532,7 +645,7 @@ impl TxnConfig {
             .and_then(|settings| settings.get("pool_size"))
             .or_else(|| db.get("pool_size"))
         {
-            Some(value) => positive_pool_size(value, "pool_size")?,
+            Some(value) => connection_count(value, "pool_size")?,
             None => self.default_pool_size()?,
         };
         let password = db
@@ -554,7 +667,20 @@ impl TxnConfig {
         let load_balance_hosts = parse_load_balance_hosts(&options)?;
         let target_session_attrs = parse_target_session_attrs(&options)?;
 
+        let limits = BackendLimits {
+            reserve_pool_size: option_count(&options, "reserve_pool_size")?,
+            min_pool_size: option_count(&options, "min_pool_size")?,
+            max_db_connections: self.effective_cap(Some(db), "max_db_connections")?,
+            max_user_connections: self.effective_cap(user_settings, "max_user_connections")?,
+            reserve_pool_timeout: duration_option(
+                &options,
+                "reserve_pool_timeout",
+                Duration::from_secs(5),
+            )?,
+            forced_user: db.contains_key("user"),
+        };
         Ok(Route {
+            limits,
             name: database.to_owned(),
             host: host.to_owned(),
             database: db.get("dbname").map_or(database, String::as_str).to_owned(),
@@ -571,9 +697,15 @@ impl TxnConfig {
         })
     }
 
+    /// Returns whether a name resolves through the wildcard auto-database
+    /// template instead of an explicit `[databases]` entry.
+    pub fn is_auto_database(&self, database: &str) -> bool {
+        !self.databases.contains_key(database) && self.databases.contains_key("*")
+    }
+
     fn default_pool_size(&self) -> io::Result<usize> {
         match self.options.get("default_pool_size") {
-            Some(value) => positive_pool_size(value, "default_pool_size"),
+            Some(value) => connection_count(value, "default_pool_size"),
             None => Ok(DEFAULT_POOL_SIZE),
         }
     }
@@ -652,10 +784,8 @@ impl TxnConfig {
         if config.database == "pgbouncer" {
             return Err(invalid("database name \"pgbouncer\" is reserved"));
         }
-        if config.pool_size == 0 || config.pool_size > Semaphore::MAX_PERMITS {
-            return Err(invalid(
-                "pool_size must be positive and within the supported connection limit",
-            ));
+        if config.pool_size > i32::MAX as usize {
+            return Err(invalid("pool_size exceeds the supported connection limit"));
         }
 
         let mut options = settings([
@@ -697,18 +827,10 @@ impl TxnConfig {
         parse_server_login_retry(&self.options)?;
         parse_load_balance_hosts(&self.options)?;
         parse_target_session_attrs(&self.options)?;
-        for (name, default) in [
-            ("query_wait_timeout", Duration::from_secs(120)),
-            ("client_idle_timeout", Duration::ZERO),
-            ("idle_transaction_timeout", Duration::ZERO),
-            ("query_timeout", Duration::ZERO),
-            ("transaction_timeout", Duration::ZERO),
-            ("server_check_delay", Duration::from_secs(30)),
-            ("server_idle_timeout", Duration::from_secs(600)),
-            ("server_lifetime", Duration::from_secs(3600)),
-            ("server_connect_timeout", DEFAULT_SERVER_CONNECT_TIMEOUT),
-        ] {
-            duration_option(&self.options, name, default)?;
+        for &(name, _, kind) in LIMIT_SETTINGS {
+            if let Some(value) = self.options.get(name) {
+                kind.normalize(name, value)?;
+            }
         }
         if let Some(value) = self.options.get("server_reset_query_always") {
             parse_bool(value).map_err(invalid)?;
@@ -745,15 +867,17 @@ impl TxnConfig {
         for (name, settings) in &self.users {
             check_settings(&format!("user {name}"), settings)?;
         }
-        if self.options.get("auth_type").map(String::as_str) == Some("hba")
-            && self.auth_hba.is_empty()
-        {
-            return Err(invalid("auth_type=hba requires a non-empty auth_hba_file"));
-        }
-        if self.options.get("auth_type").map(String::as_str) == Some("hba")
-            && self.passwords.is_empty()
-        {
-            return Err(invalid("auth_type=hba requires users in auth_file"));
+        self.validate_auth_method(self.options.get("auth_type").map(String::as_str))
+    }
+
+    pub(crate) fn validate_auth_method(&self, method: Option<&str>) -> io::Result<()> {
+        if method == Some("hba") {
+            if self.auth_hba.is_empty() {
+                return Err(invalid("auth_type=hba requires a non-empty auth_hba_file"));
+            }
+            if self.passwords.is_empty() {
+                return Err(invalid("auth_type=hba requires users in auth_file"));
+            }
         }
         Ok(())
     }
@@ -880,7 +1004,7 @@ fn parse_auth_hba_file(path: &Path) -> io::Result<Vec<AuthHbaRule>> {
             _ => {
                 return Err(config_error(
                     &location,
-                    "invalid auth_hba_file rule; expected local or host trust rule",
+                    "invalid auth_hba_file rule; expected local or host rule",
                 ));
             }
         };
@@ -891,13 +1015,15 @@ fn parse_auth_hba_file(path: &Path) -> io::Result<Vec<AuthHbaRule>> {
             .map(|address| parse_hba_address(address))
             .transpose()
             .map_err(|message| config_error(&location, message))?;
-        let trust = match method.as_str() {
-            "trust" => true,
-            "reject" => false,
+        let method = match method.as_str() {
+            "trust" => AuthHbaMethod::Trust,
+            "reject" => AuthHbaMethod::Reject,
+            "md5" => AuthHbaMethod::Md5,
+            "scram-sha-256" => AuthHbaMethod::Scram,
             _ => {
                 return Err(config_error(
                     &location,
-                    "only trust and reject methods are supported in auth_hba_file",
+                    "only trust, reject, md5, and scram-sha-256 methods are supported in auth_hba_file",
                 ));
             }
         };
@@ -907,7 +1033,7 @@ fn parse_auth_hba_file(path: &Path) -> io::Result<Vec<AuthHbaRule>> {
             databases,
             users,
             address,
-            trust,
+            method,
         });
     }
     Ok(rules)
@@ -1177,12 +1303,6 @@ fn parse_ini_file(
                 parsed.options.insert(key.to_owned(), value.to_owned());
             }
             Section::Databases => {
-                if key == "*" {
-                    return Err(config_error(
-                        &location,
-                        "auto-databases (*) are not supported by this build",
-                    ));
-                }
                 if key == "pgbouncer" {
                     return Err(config_error(
                         &location,
@@ -1307,6 +1427,34 @@ fn parse_settings(
     for (key, value) in parse_pairs(input)? {
         if !allowed.contains(&key.as_str()) {
             return Err(format!("unrecognized {kind}: {key}"));
+        }
+        let key = if key == "reserve_pool" {
+            "reserve_pool_size".to_owned()
+        } else {
+            key
+        };
+        // Keep inheritance on the configuration side so every caller sees the
+        // same effective value, including after a reload.
+        if value == "-1"
+            && matches!(
+                key.as_str(),
+                "query_wait_timeout" | "pool_size" | "reserve_pool_size" | "min_pool_size"
+            )
+        {
+            settings.remove(&key);
+            continue;
+        }
+        if matches!(
+            key.as_str(),
+            "server_lifetime"
+                | "client_idle_timeout"
+                | "query_timeout"
+                | "transaction_timeout"
+                | "idle_transaction_timeout"
+        ) && value.parse::<f64>() == Ok(0.0)
+        {
+            settings.remove(&key);
+            continue;
         }
         settings.insert(key, value);
     }
@@ -1439,20 +1587,12 @@ fn check_settings(scope: &str, settings: &HashMap<String, String>) -> io::Result
         parse_backend_hosts(host, port).map_err(|error| invalid(format!("{scope}: {error}")))?;
     }
     if let Some(size) = settings.get("pool_size") {
-        positive_pool_size(size, "pool_size")
+        connection_count(size, "pool_size")
             .map_err(|error| invalid(format!("{scope}: {error}")))?;
     }
-    for name in [
-        "client_idle_timeout",
-        "idle_transaction_timeout",
-        "query_timeout",
-        "query_wait_timeout",
-        "server_lifetime",
-        "transaction_timeout",
-    ] {
-        if settings.contains_key(name) {
-            duration_option(settings, name, Duration::ZERO)
-                .map_err(|error| invalid(format!("{scope}: {error}")))?;
+    for (key, value) in settings {
+        if let Some(result) = normalize_limit_setting(key, value) {
+            result.map_err(|error| invalid(format!("{scope}: {error}")))?;
         }
     }
     if let Some(mode) = settings.get("load_balance_hosts") {
@@ -1489,45 +1629,69 @@ fn parse_port(value: &str, what: &str) -> io::Result<u16> {
     }
 }
 
-fn positive_pool_size(value: &str, what: &str) -> io::Result<usize> {
-    match parse_value::<usize>(value, what)? {
-        0 => Err(invalid(format!("{what} must be positive"))),
-        size if size > Semaphore::MAX_PERMITS => Err(invalid(format!(
+fn connection_count(value: &str, what: &str) -> io::Result<usize> {
+    let count = parse_value::<u32>(value, what)?;
+    if count > i32::MAX as u32 {
+        return Err(invalid(format!(
             "{what} exceeds the supported connection limit"
-        ))),
-        size => Ok(size),
+        )));
     }
+    Ok(count as usize)
+}
+
+fn option_count(options: &HashMap<String, String>, name: &str) -> io::Result<usize> {
+    options
+        .get(name)
+        .map_or(Ok(0), |value| connection_count(value, name))
+}
+
+impl LimitKind {
+    fn normalize(self, name: &str, value: &str) -> io::Result<String> {
+        match self {
+            Self::Count => Ok(connection_count(value, name)?.to_string()),
+            Self::Boolean => Ok(if parse_bool(value).map_err(invalid)? {
+                "1"
+            } else {
+                "0"
+            }
+            .to_owned()),
+            Self::ScramIterations => {
+                let count = parse_value::<u32>(value, name)?;
+                let maximum = crate::txn_startup::MAX_SCRAM_ITERATIONS;
+                if !(1..=maximum).contains(&count) {
+                    return Err(invalid(format!(
+                        "scram_iterations must be between 1 and {maximum}"
+                    )));
+                }
+                Ok(count.to_string())
+            }
+            Self::Seconds => Ok(parse_duration(value, name)?.as_secs_f64().to_string()),
+        }
+    }
+}
+
+pub(crate) fn normalize_limit_setting(name: &str, value: &str) -> Option<io::Result<String>> {
+    LIMIT_SETTINGS
+        .iter()
+        .find(|(key, _, _)| *key == name)
+        .map(|(_, _, kind)| kind.normalize(name, value))
 }
 
 fn parse_server_login_retry(options: &HashMap<String, String>) -> io::Result<Duration> {
-    let Some(value) = options.get("server_login_retry") else {
-        return Ok(DEFAULT_SERVER_LOGIN_RETRY);
-    };
-    let seconds = value.parse::<f64>().map_err(|_| {
-        invalid(format!(
-            "server_login_retry must be a non-negative number of seconds: {value}"
-        ))
-    })?;
-    if !seconds.is_finite() || seconds < 0.0 {
-        return Err(invalid(format!(
-            "server_login_retry must be a non-negative number of seconds: {value}"
-        )));
-    }
-    Duration::try_from_secs_f64(seconds).map_err(|_| {
-        invalid(format!(
-            "server_login_retry is outside the supported range: {value}"
-        ))
-    })
+    duration_option(options, "server_login_retry", DEFAULT_SERVER_LOGIN_RETRY)
 }
 
-fn duration_option(
+pub(crate) fn duration_option(
     options: &HashMap<String, String>,
     name: &str,
     default: Duration,
 ) -> io::Result<Duration> {
-    let Some(value) = options.get(name) else {
-        return Ok(default);
-    };
+    options
+        .get(name)
+        .map_or(Ok(default), |value| parse_duration(value, name))
+}
+
+fn parse_duration(value: &str, name: &str) -> io::Result<Duration> {
     let seconds = value.parse::<f64>().map_err(|_| {
         invalid(format!(
             "{name} must be a non-negative number of seconds: {value}"
@@ -1538,28 +1702,33 @@ fn duration_option(
             "{name} must be a non-negative number of seconds: {value}"
         )));
     }
-    Duration::try_from_secs_f64(seconds)
-        .map_err(|_| invalid(format!("{name} is outside the supported range: {value}")))
+    let duration = Duration::try_from_secs_f64(seconds)
+        .map_err(|_| invalid(format!("{name} is outside the supported range: {value}")))?;
+    if duration.as_micros() > u128::from(u64::MAX) {
+        return Err(invalid(format!(
+            "{name} is outside the supported range: {value}"
+        )));
+    }
+    Ok(duration)
 }
 
 pub(crate) fn set_transaction_defaults(options: &mut HashMap<String, String>) {
-    for (name, value) in [
+    let other_defaults = [
+        ("admin_users", ""),
+        ("auth_type", crate::txn_startup::DEFAULT_AUTH_TYPE),
+        ("stats_users", ""),
         ("pool_mode", "transaction"),
-        ("max_client_conn", "100"),
-        ("client_login_timeout", "60"),
-        ("query_wait_timeout", "120"),
         ("load_balance_hosts", "round-robin"),
         ("target_session_attrs", "any"),
         ("server_reset_query", "DISCARD ALL"),
         ("server_reset_query_always", "0"),
-        ("server_check_delay", "30"),
         ("server_check_query", "<empty>"),
-        ("server_idle_timeout", "600"),
-        ("server_lifetime", "3600"),
-        ("server_connect_timeout", "15"),
-        ("server_login_retry", "15"),
         ("server_tls_sslmode", "prefer"),
-    ] {
+    ];
+    for (name, value) in other_defaults
+        .into_iter()
+        .chain(LIMIT_SETTINGS.iter().map(|&(name, value, _)| (name, value)))
+    {
         options
             .entry(name.to_owned())
             .or_insert_with(|| value.to_owned());
@@ -1599,6 +1768,16 @@ fn validate_client_tls_settings(options: &HashMap<String, String>) -> io::Result
         ));
     }
     Ok(())
+}
+
+pub(crate) fn bool_option(
+    options: &HashMap<String, String>,
+    name: &str,
+    default: bool,
+) -> io::Result<bool> {
+    options.get(name).map_or(Ok(default), |value| {
+        parse_bool(value).map_err(|error| invalid(format!("{name}: {error}")))
+    })
 }
 
 fn parse_bool(value: &str) -> Result<bool, String> {
@@ -1875,6 +2054,30 @@ mod tests {
     }
 
     #[test]
+    fn wildcard_database_routes_unknown_names_and_exact_entries_win() {
+        let dir = TestDir::new("wildcard-routes");
+        let path = dir.write(
+            "config.ini",
+            "[databases]\n* = host=127.0.0.1 dbname=template user=forced\n\
+             known = host=127.0.0.1 dbname=explicit\n\
+             [pgbouncer]\nauth_type = trust\n",
+        );
+        let config = TxnConfig::load(&path).unwrap();
+
+        let automatic = config.route("created", "client").unwrap();
+        assert_eq!(automatic.name, "created");
+        assert_eq!(automatic.database, "template");
+        assert_eq!(automatic.user, "forced");
+        assert!(automatic.limits.forced_user);
+        assert!(config.is_auto_database("created"));
+
+        let explicit = config.route("known", "client").unwrap();
+        assert_eq!(explicit.database, "explicit");
+        assert!(!config.is_auto_database("known"));
+        assert_eq!(config.route("missing", "client").unwrap().name, "missing");
+    }
+
+    #[test]
     fn pool_configuration_tracks_credentials_but_allows_capacity_changes() {
         let dir = TestDir::new("pool-configuration");
         dir.write("userlist.txt", USERLIST);
@@ -1978,8 +2181,7 @@ mod tests {
             "[pgbouncer]\ntransaction_timeout = NaN\n",
             "[databases]\np = host=127.0.0.1 nope=1\n",
             "[databases]\npgbouncer = host=127.0.0.1\n",
-            "[databases]\n* = host=127.0.0.1\n",
-            "[databases]\nq = host=127.0.0.1 pool_size=0\n",
+            "[databases]\nq = host=127.0.0.1 pool_size=-2\n",
             "[unknown]\nx = y\n",
             "listen_port = 6432\n",
         ];
@@ -2325,6 +2527,77 @@ mod tests {
                 .get("server_connect_timeout")
                 .map(String::as_str),
             Some("15")
+        );
+    }
+
+    #[test]
+    fn connection_limits_distinguish_the_login_from_the_backend_user() {
+        let dir = TestDir::new("connection-limits");
+        let path = dir.write("limits.ini", "\
+[pgbouncer]
+max_db_connections = 8
+max_user_connections = 5
+max_user_client_connections = 6
+max_db_client_connections = 9
+server_lifetime = 15
+query_wait_timeout = 20
+reserve_pool_timeout = 0.125
+[databases]
+* = host=localhost max_db_client_connections=2
+app = host=localhost user=svc pool_size=3 reserve_pool=2 min_pool_size=1 max_db_connections=0 max_db_client_connections=7 server_lifetime=0 query_wait_timeout=4
+[users]
+svc = pool_size=0 max_user_connections=4 max_user_client_connections=1 query_wait_timeout=-1
+alice = max_user_client_connections=3
+");
+        let config = TxnConfig::load(&path).unwrap();
+        let route = config.route("app", "alice").unwrap();
+        assert_eq!(config.client_limits("app", "alice").unwrap(), (7, 3));
+        assert_eq!(config.client_limits("app", "bob").unwrap(), (7, 6));
+        assert_eq!(config.client_limits("fallback", "bob").unwrap(), (2, 6));
+        assert_eq!(config.client_limits("pgbouncer", "bob").unwrap(), (9, 6));
+        assert_eq!(route.pool_size, 0);
+        assert_eq!(route.limits.max_db_connections, 8);
+        assert_eq!(route.limits.max_user_connections, 4);
+        assert_eq!(route.limits.min_pool_size, 1);
+        assert_eq!(route.limits.reserve_pool_size, 2);
+        assert_eq!(
+            route.limits.reserve_pool_timeout,
+            Duration::from_millis(125)
+        );
+        assert!(route.limits.forced_user);
+        assert_eq!(route.options["server_lifetime"], "15");
+        assert_eq!(route.options["query_wait_timeout"], "4");
+    }
+
+    #[test]
+    fn limit_values_preserve_units_and_reject_invalid_values() {
+        for (name, value) in [
+            ("max_db_connections", "-1"),
+            ("max_user_connections", "0.125"),
+            ("query_wait_notify", "0.5"),
+            ("dns_zone_check_period", "NaN"),
+            ("pool_idle_timeout", "-0.1"),
+            ("scram_iterations", "0"),
+            ("scram_iterations", "1000001"),
+            ("tcp_keepidle", "2147483648"),
+            ("server_lifetime", "1e18"),
+        ] {
+            assert!(
+                normalize_limit_setting(name, value).unwrap().is_err(),
+                "{name}={value}"
+            );
+        }
+        assert_eq!(
+            normalize_limit_setting("cancel_wait_timeout", "0.125")
+                .unwrap()
+                .unwrap(),
+            "0.125"
+        );
+        assert_eq!(
+            normalize_limit_setting("max_client_conn", "0")
+                .unwrap()
+                .unwrap(),
+            "0"
         );
     }
 

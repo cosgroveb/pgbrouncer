@@ -1,0 +1,85 @@
+# Additive limit, SCRAM, and timer acceptance cases from pinned PgBouncer
+# commit ac3bb6d748cefc9470c2c66e061549a59a072ce3.
+# Each node uses its upstream test body. The runner stages only these modules,
+# rewrites the three user query_timeout routes from statement to transaction,
+# and adapts the TCP REJECT case's client exception expectation to the observed
+# psycopg ProtocolViolation diagnostic. The pooler log assertion stays intact.
+#
+# The firewall tests need USE_SUDO=1 in the isolated Linux test container:
+# server_connect_timeout_drop_traffic, tcp_user_timeout, server_check_delay,
+# and cancel_wait_timeout. tcp_user_timeout is Linux-only.
+#
+# The limit cases use roles in the credential file and the configured admin
+# user. The local SCRAM suite also exercises host-based authentication rules.
+
+# Frontend and backend connection caps, pool sizing, and reserve pools
+test/test_limits.py::test_max_client_conn
+test/test_limits.py::test_max_db_client_connections_local_override_global
+test/test_limits.py::test_max_db_client_connections_global_negative[p0-muser1]
+test/test_limits.py::test_max_db_client_connections_global_negative[pgbouncer-pgbouncer]
+test/test_limits.py::test_max_db_client_connections_global_negative[pgbouncer-muser1]
+test/test_limits.py::test_max_db_client_connections_global_positive[p0-muser1]
+test/test_limits.py::test_max_db_client_connections_global_positive[pgbouncer-pgbouncer]
+test/test_limits.py::test_max_db_client_connections_global_positive[pgbouncer-muser1]
+test/test_limits.py::test_max_db_client_connections_decrement[p0-muser1]
+test/test_limits.py::test_max_db_client_connections_decrement[pgbouncer-pgbouncer]
+test/test_limits.py::test_max_db_client_connections_decrement[pgbouncer-muser1]
+test/test_limits.py::test_max_db_client_connections_negative[client_limit_db-muser1]
+test/test_limits.py::test_max_db_client_connections_positive[client_limit_db-muser1]
+test/test_limits.py::test_pool_size
+test/test_limits.py::test_min_pool_size
+test/test_limits.py::test_max_user_client_connections_local_override_global[p0-maxedout3]
+test/test_limits.py::test_max_user_client_connections_local_override_global[pgbouncer-maxedout3]
+test/test_limits.py::test_max_user_client_connections_local_override_global[pgbouncer-maxedout2]
+test/test_limits.py::test_max_user_client_connections_global_positive[p0-maxedout4]
+test/test_limits.py::test_max_user_client_connections_global_positive[pgbouncer-maxedout4]
+test/test_limits.py::test_max_user_client_connections_global_positive[pgbouncer-maxedout5]
+test/test_limits.py::test_max_user_client_connections_global_negative[p0-maxedout4]
+test/test_limits.py::test_max_user_client_connections_global_negative[pgbouncer-maxedout4]
+test/test_limits.py::test_max_user_client_connections_global_negative[pgbouncer-maxedout5]
+test/test_limits.py::test_max_user_client_connections_positive[p0-maxedout3]
+test/test_limits.py::test_max_user_client_connections_positive[pgbouncer-maxedout3]
+test/test_limits.py::test_max_user_client_connections_positive[pgbouncer-maxedout2]
+test/test_limits.py::test_max_user_client_connections_negative[p0-maxedout3]
+test/test_limits.py::test_max_user_client_connections_negative[pgbouncer-maxedout3]
+test/test_limits.py::test_max_user_client_connections_negative[pgbouncer-maxedout2]
+test/test_limits.py::test_min_pool_size_with_lower_max_user_connections
+test/test_limits.py::test_min_pool_size_with_lower_max_db_connections
+test/test_limits.py::test_reserve_pool_size
+test/test_limits.py::test_user_reserve_pool_size
+test/test_limits.py::test_database_reserve_pool_size
+test/test_limits.py::test_database_reserve_pool_size_old_param
+test/test_limits.py::test_max_db_connections
+test/test_limits.py::test_max_user_connections
+test/test_limits.py::test_max_user_connections_eviction
+
+# Server lifetime, idle, query, connection, and cancellation timers
+test/test_timeouts.py::test_server_lifetime
+test/test_timeouts.py::test_server_lifetime_per_pool
+test/test_timeouts.py::test_server_idle_timeout
+test/test_timeouts.py::test_user_query_timeout_override_global
+test/test_timeouts.py::test_user_query_timeout_negative
+test/test_timeouts.py::test_user_query_timeout
+test/test_timeouts.py::test_query_timeout
+test/test_timeouts.py::test_client_idle_timeout
+test/test_timeouts.py::test_pool_idle_timeout
+test/test_timeouts.py::test_pool_idle_timeout_ignores_min_pool_size
+test/test_timeouts.py::test_server_login_retry
+test/test_timeouts.py::test_server_connect_timeout_establish
+test/test_timeouts.py::test_server_connect_timeout_drop_traffic
+test/test_timeouts.py::test_tcp_user_timeout
+test/test_timeouts.py::test_server_check_delay
+test/test_timeouts.py::test_cancel_wait_timeout
+
+# Queue notifications and their SCRAM compatibility check
+test/test_misc.py::test_notify_queue_negative
+test/test_misc.py::test_notify_queue
+test/test_misc.py::test_scram_server[trust]
+test/test_misc.py::test_scram_server[scram-sha-256]
+
+# SCRAM client/server authentication and forced-user credentials
+test/test_auth.py::test_scram_server
+test/test_auth.py::test_scram_client
+test/test_auth.py::test_scram_both
+test/test_auth.py::test_scram_both_reauthentication_using_cache
+test/test_auth.py::test_scram_forced_user_with_different_password

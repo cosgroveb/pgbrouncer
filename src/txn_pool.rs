@@ -1,4 +1,6 @@
-use std::collections::{HashMap, VecDeque};
+#[cfg(test)]
+use std::collections::HashMap;
+use std::collections::VecDeque;
 use std::io;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
@@ -9,19 +11,20 @@ use tokio::sync::{Mutex as AsyncMutex, Notify};
 use tokio::time::{sleep_until, timeout};
 
 use crate::protocol::{frame, frame_body, frame_kind};
-use crate::txn_config::{Level, LoadBalanceHosts, Route, log};
+use crate::txn_capacity::{CancelCapacity, CapacityAdmission, PoolCapacity, PoolSlot};
+use crate::txn_config::{Level, LoadBalanceHosts, Route, bool_option, duration_option, log};
 use crate::txn_dns::{DnsCache, DnsLease};
 use crate::txn_params::{Tracking, Vars, Welcome};
 use crate::txn_prepared::BackendStatements;
 use crate::txn_startup::{self, BackendEndpoint, BackendKeyData, BackendSocket, Login};
 use crate::txn_state::{Control, ServerInfo, ServerSlot, ServerState};
 
+#[cfg(test)]
 const DEFAULT_QUERY_WAIT: Duration = Duration::from_secs(120);
 const DEFAULT_SERVER_CHECK_DELAY: Duration = Duration::from_secs(30);
 const DEFAULT_SERVER_IDLE_TIMEOUT: Duration = Duration::from_secs(600);
 const DEFAULT_SERVER_LIFETIME: Duration = Duration::from_secs(3600);
 const DEFAULT_SERVER_CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
-const DEFAULT_DNS_MAX_TTL: Duration = Duration::from_secs(15);
 const IDLE_LIVENESS_INTERVAL: Duration = Duration::from_secs(1);
 const CHECK_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -128,6 +131,38 @@ struct PoolState {
     failed_login: Option<CachedLoginFailure>,
 }
 
+#[derive(Clone, Copy, Eq, PartialEq)]
+struct TimerPolicy {
+    check_delay: Duration,
+    idle_timeout: Duration,
+    lifetime: Duration,
+    connect_timeout: Duration,
+}
+
+impl TimerPolicy {
+    fn from_route(route: &Route) -> io::Result<Self> {
+        let options = &route.options;
+        Ok(Self {
+            check_delay: duration_option(
+                options,
+                "server_check_delay",
+                DEFAULT_SERVER_CHECK_DELAY,
+            )?,
+            idle_timeout: duration_option(
+                options,
+                "server_idle_timeout",
+                DEFAULT_SERVER_IDLE_TIMEOUT,
+            )?,
+            lifetime: duration_option(options, "server_lifetime", DEFAULT_SERVER_LIFETIME)?,
+            connect_timeout: duration_option(
+                options,
+                "server_connect_timeout",
+                DEFAULT_SERVER_CONNECT_TIMEOUT,
+            )?,
+        })
+    }
+}
+
 struct CachedLoginFailure {
     error: io::Error,
     last_attempt: Instant,
@@ -155,167 +190,41 @@ impl CachedLoginFailure {
     }
 }
 
-struct CapacityState {
-    limit: usize,
-    allocated: usize,
-    established: usize,
-    connecting: usize,
-    closed: bool,
-}
-
-/// Counts every backend connection, including connections that are opening or
-/// held by active transactions. A smaller limit blocks new leases until old
-/// connections drain.
-struct PoolCapacity {
-    state: Mutex<CapacityState>,
-    changed: Notify,
-}
-
-struct PoolSlot {
-    capacity: Arc<PoolCapacity>,
-    established: bool,
-    connecting: bool,
-}
-
-impl PoolCapacity {
-    fn new(limit: usize) -> Self {
-        Self {
-            state: Mutex::new(CapacityState {
-                limit,
-                allocated: 0,
-                established: 0,
-                connecting: 0,
-                closed: false,
-            }),
-            changed: Notify::new(),
-        }
-    }
-
-    fn try_acquire(self: &Arc<Self>) -> io::Result<Option<PoolSlot>> {
-        let mut state = self.state();
-        if state.closed {
-            return Err(closed_error());
-        }
-        if state.allocated >= state.limit {
-            return Ok(None);
-        }
-        state.allocated += 1;
-        Ok(Some(PoolSlot {
-            capacity: Arc::clone(self),
-            established: false,
-            connecting: false,
-        }))
-    }
-
-    async fn acquire(self: &Arc<Self>) -> io::Result<PoolSlot> {
-        loop {
-            let changed = self.changed.notified();
-            tokio::pin!(changed);
-            changed.as_mut().enable();
-            if let Some(slot) = self.try_acquire()? {
-                return Ok(slot);
-            }
-            changed.await;
-        }
-    }
-
-    fn resize(&self, limit: usize) {
-        self.state().limit = limit;
-        self.changed.notify_waiters();
-    }
-
-    fn close(&self) {
-        self.state().closed = true;
-        self.changed.notify_waiters();
-    }
-
-    fn over_limit(&self) -> bool {
-        let state = self.state();
-        state.allocated > state.limit
-    }
-
-    fn can_checkout(&self) -> bool {
-        let state = self.state();
-        !state.closed && state.allocated <= state.limit
-    }
-
-    fn has_established(&self) -> bool {
-        self.state().established > 0
-    }
-
-    fn has_connecting(&self) -> bool {
-        self.state().connecting > 0
-    }
-
-    fn state(&self) -> MutexGuard<'_, CapacityState> {
-        self.state.lock().unwrap_or_else(PoisonError::into_inner)
-    }
-}
-
-impl Drop for PoolSlot {
-    fn drop(&mut self) {
-        let mut state = self.capacity.state();
-        state.allocated -= 1;
-        if self.established {
-            state.established -= 1;
-        }
-        if self.connecting {
-            state.connecting -= 1;
-        }
-        drop(state);
-        self.capacity.changed.notify_waiters();
-    }
-}
-
-impl PoolSlot {
-    fn mark_connecting(&mut self) {
-        if self.established || self.connecting {
-            return;
-        }
-        self.capacity.state().connecting += 1;
-        self.connecting = true;
-    }
-
-    fn mark_established(&mut self) {
-        if self.established {
-            return;
-        }
-        let mut state = self.capacity.state();
-        if self.connecting {
-            state.connecting -= 1;
-            self.connecting = false;
-        }
-        state.established += 1;
-        self.established = true;
-    }
-}
-
 /// Backends for one route. The welcome is shared by every login on the route
 /// because PostgreSQL startup depends only on the route's user and database.
 pub struct Pool {
     route: Mutex<Route>,
     control: Control,
     tracking: Tracking,
+    #[cfg(test)]
     query_wait: Duration,
     reset_query: Option<Vec<u8>>,
     reset_query_always: bool,
     check_query: Option<Vec<u8>>,
-    check_delay: Duration,
-    server_idle_timeout: Duration,
-    server_lifetime: Duration,
-    server_connect_timeout: Duration,
-    dns_max_ttl: Duration,
+    timers: Mutex<TimerPolicy>,
     server_login_retry: Mutex<Duration>,
-    dns: DnsCache,
-    capacity: Arc<PoolCapacity>,
+    dns: Arc<DnsCache>,
+    capacity: PoolCapacity,
+    cancel_capacity: Arc<CancelCapacity>,
     login_serial: AsyncMutex<()>,
     idle_returned: Arc<Notify>,
     maintenance_started: AtomicBool,
+    min_pool_opening: AtomicBool,
+    min_pool_login: Mutex<Option<Arc<Login>>>,
     state: Mutex<PoolState>,
 }
 
 impl Pool {
+    #[cfg(test)]
     pub fn new(route: Route, control: Control) -> io::Result<Self> {
+        Self::new_with_dns(route, control, Arc::new(DnsCache::default()))
+    }
+
+    pub(crate) fn new_with_dns(
+        route: Route,
+        control: Control,
+        dns: Arc<DnsCache>,
+    ) -> io::Result<Self> {
         if route.hosts.is_empty() {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -323,6 +232,8 @@ impl Pool {
             ));
         }
         let options = &route.options;
+        dns.configure_from_options(options)?;
+        let timers = TimerPolicy::from_route(&route)?;
         let tracking = Tracking::from_options(options)?;
         let reset_query = options
             .get("server_reset_query")
@@ -333,37 +244,36 @@ impl Pool {
             Some("") => None,
             Some(query) => Some(query.as_bytes().to_vec()),
         };
+        let capacity = control.backend_capacity().register_pool(
+            &route.name,
+            &route.user,
+            route.pool_size,
+            route.limits.reserve_pool_size,
+        );
+        capacity.set_aggregate_limits(
+            route.limits.max_db_connections,
+            route.limits.max_user_connections,
+        );
+        let cancel_capacity = capacity.cancel_capacity();
         Ok(Self {
+            #[cfg(test)]
             query_wait: duration_option(options, "query_wait_timeout", DEFAULT_QUERY_WAIT)?,
             reset_query: (!reset_query.is_empty()).then(|| reset_query.as_bytes().to_vec()),
             reset_query_always: bool_option(options, "server_reset_query_always", false)?,
             check_query,
-            check_delay: duration_option(
-                options,
-                "server_check_delay",
-                DEFAULT_SERVER_CHECK_DELAY,
-            )?,
-            server_idle_timeout: duration_option(
-                options,
-                "server_idle_timeout",
-                DEFAULT_SERVER_IDLE_TIMEOUT,
-            )?,
-            server_lifetime: duration_option(options, "server_lifetime", DEFAULT_SERVER_LIFETIME)?,
-            server_connect_timeout: duration_option(
-                options,
-                "server_connect_timeout",
-                DEFAULT_SERVER_CONNECT_TIMEOUT,
-            )?,
-            dns_max_ttl: duration_option(options, "dns_max_ttl", DEFAULT_DNS_MAX_TTL)?,
+            timers: Mutex::new(timers),
             server_login_retry: Mutex::new(route.server_login_retry),
             tracking,
             control,
-            dns: DnsCache::default(),
-            capacity: Arc::new(PoolCapacity::new(route.pool_size)),
+            dns,
+            capacity,
+            cancel_capacity,
             login_serial: AsyncMutex::new(()),
             route: Mutex::new(route),
             idle_returned: Arc::new(Notify::new()),
             maintenance_started: AtomicBool::new(false),
+            min_pool_opening: AtomicBool::new(false),
+            min_pool_login: Mutex::new(None),
             state: Mutex::new(PoolState {
                 idle: VecDeque::new(),
                 welcome: None,
@@ -394,23 +304,72 @@ impl Pool {
     }
 
     pub fn route_matches(&self, route: &Route) -> bool {
-        self.route().same_pool_configuration(route)
+        self.route
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .same_pool_configuration(route)
     }
 
     /// Applies settings that can change without retiring backend connections.
     pub fn reconfigure(&self, route: &Route) {
+        let capacity_policy_changed = {
+            let mut current = self.route.lock().unwrap_or_else(PoisonError::into_inner);
+            if current.pool_size == route.pool_size
+                && current.limits == route.limits
+                && current.server_login_retry == route.server_login_retry
+                && current.options == route.options
+            {
+                return;
+            }
+            let changed = current.limits.max_db_connections != route.limits.max_db_connections
+                || current.limits.max_user_connections != route.limits.max_user_connections
+                || current.limits.reserve_pool_timeout != route.limits.reserve_pool_timeout;
+            *current = route.clone();
+            changed
+        };
+        self.capacity.set_aggregate_limits(
+            route.limits.max_db_connections,
+            route.limits.max_user_connections,
+        );
+        self.dns
+            .configure_from_options(&route.options)
+            .expect("reloaded DNS settings were validated");
+        let next_timers =
+            TimerPolicy::from_route(route).expect("reloaded timer settings were validated");
+        let timers_changed = {
+            let mut timers = self.timers.lock().unwrap_or_else(PoisonError::into_inner);
+            if *timers == next_timers {
+                false
+            } else {
+                *timers = next_timers;
+                true
+            }
+        };
         *self
             .server_login_retry
             .lock()
             .unwrap_or_else(PoisonError::into_inner) = route.server_login_retry;
-        *self.route.lock().unwrap_or_else(PoisonError::into_inner) = route.clone();
-        self.resize(route.pool_size);
+        self.resize_capacity(route.pool_size, route.limits.reserve_pool_size);
+        if capacity_policy_changed {
+            self.capacity.notify_changed();
+        }
+        if timers_changed {
+            self.idle_returned.notify_waiters();
+        }
     }
 
     /// Changes the connection limit without replacing the pool. This keeps
     /// clients that wait during RECONNECT attached to the current pool.
+    #[cfg(test)]
     pub fn resize(&self, pool_size: usize) {
-        self.capacity.resize(pool_size);
+        let reserve_pool_size = self.route().limits.reserve_pool_size;
+        self.resize_capacity(pool_size, reserve_pool_size);
+    }
+
+    fn resize_capacity(&self, pool_size: usize, reserve_pool_size: usize) {
+        if !self.capacity.resize(pool_size, reserve_pool_size) {
+            return;
+        }
         while self.capacity.over_limit() {
             let excess = self.state().idle.pop_front();
             let Some(excess) = excess else {
@@ -419,6 +378,10 @@ impl Pool {
             drop(excess);
         }
         self.idle_returned.notify_waiters();
+    }
+
+    fn timer_policy(&self) -> TimerPolicy {
+        *self.timers.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     /// Marks every existing backend obsolete and rejects new work on this pool.
@@ -502,11 +465,27 @@ impl Pool {
 
     /// Returns a backend that the caller may attach to a client. Waits up to
     /// `query_wait_timeout` for an idle connection or a free slot.
+    #[cfg(test)]
     pub async fn checkout(self: Arc<Self>, login: Arc<Login>) -> io::Result<Backend> {
+        let wait_timeout = self.query_wait;
+        self.checkout_with_timeout(login, wait_timeout).await
+    }
+
+    /// Checks out a backend with the timeout resolved for the frontend login.
+    /// A zero timeout disables the wait limit.
+    pub async fn checkout_with_timeout(
+        self: Arc<Self>,
+        login: Arc<Login>,
+        wait_timeout: Duration,
+    ) -> io::Result<Backend> {
         self.ensure_maintenance();
-        let result = timeout(self.query_wait, self.acquire(&login))
-            .await
-            .map_err(|_| query_wait_error())?;
+        let result = if wait_timeout.is_zero() {
+            self.acquire(&login).await
+        } else {
+            timeout(wait_timeout, self.acquire(&login))
+                .await
+                .map_err(|_| query_wait_error())?
+        };
         let mut backend = match result {
             Ok(backend) => backend,
             Err(error) => {
@@ -558,11 +537,12 @@ impl Pool {
     }
 
     fn return_clean_backend(&self, mut backend: Backend) {
+        let timers = self.timer_policy();
         let mut state = self.state();
         if state.retired
             || state.paused
             || backend.generation != state.generation
-            || self.lifetime_expired(&backend)
+            || self.lifetime_expired(&backend, &timers)
             || backend.dns_lease.as_ref().is_some_and(DnsLease::is_stale)
             || self.capacity.over_limit()
         {
@@ -572,6 +552,7 @@ impl Pool {
         backend.server.set_state(ServerState::Idle);
         state.idle.push_back(backend);
         drop(state);
+        self.capacity.notify_changed();
         self.idle_returned.notify_waiters();
     }
 
@@ -579,9 +560,8 @@ impl Pool {
     /// joins the idle list, and its welcome becomes the route's welcome.
     pub async fn login_fresh(self: Arc<Self>, login: Arc<Login>) -> io::Result<Arc<Welcome>> {
         self.ensure_maintenance();
-        let result = timeout(self.query_wait, async {
+        let login_future = async {
             let mut retrying_failed_host = self.failed_login().is_none();
-            let mut failed_host_attempts = 0;
             loop {
                 self.wait_until_available().await?;
                 let login_lock = self.login_serial.lock().await;
@@ -589,13 +569,12 @@ impl Pool {
                     drop(login_lock);
                     return Ok(welcome);
                 }
-                let route = self.route();
                 if let Some((error, remaining)) = self.failed_login() {
                     drop(login_lock);
-                    if retrying_failed_host
-                        && !self.has_usable_established()
+                    if !self.has_usable_established()
                         && txn_startup::is_retryable_backend_login_failure(&error)
                     {
+                        retrying_failed_host = true;
                         if !remaining.is_zero() {
                             self.wait_for_retry_or_backend(remaining).await;
                         }
@@ -610,7 +589,6 @@ impl Pool {
                 let backend = match self.open(slot, &login).await {
                     Ok(backend) => backend,
                     Err(error) => {
-                        failed_host_attempts += 1;
                         let retry = !self.has_usable_established()
                             && txn_startup::is_retryable_backend_login_failure(&error);
                         let remaining = self
@@ -624,9 +602,6 @@ impl Pool {
                         }
                         if retry {
                             retrying_failed_host = true;
-                            if failed_host_attempts >= route.hosts.len() {
-                                failed_host_attempts = 0;
-                            }
                             if !remaining.is_zero() {
                                 self.wait_for_retry_or_backend(remaining).await;
                             }
@@ -658,10 +633,8 @@ impl Pool {
                     }
                 }
             }
-        })
-        .await
-        .map_err(|_| query_wait_error())?;
-        match result {
+        };
+        match login_future.await {
             Ok(welcome) => Ok(welcome),
             Err(error) => {
                 if txn_startup::is_password_authentication_failure(&error) {
@@ -676,8 +649,8 @@ impl Pool {
     }
 
     async fn acquire(&self, login: &Login) -> io::Result<Backend> {
-        let mut failed_host_attempts = 0;
         let mut retrying_failed_login = self.failed_login().is_none();
+        let waiter_started = Instant::now();
         loop {
             let returned = self.idle_returned.notified();
             tokio::pin!(returned);
@@ -715,82 +688,107 @@ impl Pool {
                 continue;
             }
 
-            tokio::select! {
-                slot = self.capacity.acquire() => {
-                    let slot = slot?;
-                    if self.is_paused() {
-                        drop(slot);
-                        self.wait_until_available().await?;
-                        continue;
-                    }
-                    let login_lock = self.login_serial.lock().await;
-                    if self.is_retired() {
-                        return Err(closed_error());
-                    }
-                    if self.is_paused() {
-                        drop(slot);
-                        drop(login_lock);
-                        self.wait_until_available().await?;
-                        continue;
-                    }
-                    if let Some((error, remaining)) = self.failed_login() {
-                        drop(slot);
-                        if !self.has_usable_established()
-                            && !self.capacity.has_connecting()
-                            && !retrying_failed_login
-                        {
-                            return Err(cached_login_error(error));
-                        }
-                        if !txn_startup::is_retryable_backend_login_failure(&error) {
-                            return Err(error);
-                        }
-                        drop(login_lock);
-                        self.wait_for_retry_or_backend(remaining).await;
-                        continue;
-                    }
-                    let route = self.route();
-                    let backend = match self.open(slot, login).await {
-                        Ok(backend) => backend,
-                        Err(error) => {
-                            drop(login_lock);
-                            if self.is_retired() {
-                                return Err(error);
-                            }
-                            if self.is_paused() {
-                                self.wait_until_available().await?;
-                                continue;
-                            }
-                            failed_host_attempts += 1;
-                            if !self.has_usable_established()
-                                && txn_startup::is_retryable_backend_login_failure(&error)
-                            {
-                                retrying_failed_login = true;
-                                if failed_host_attempts >= route.hosts.len() {
-                                    failed_host_attempts = 0;
-                                }
-                                if let Some((_, remaining)) = self.failed_login()
-                                    && !remaining.is_zero()
-                                {
-                                    self.wait_for_retry_or_backend(remaining).await;
-                                }
-                                continue;
-                            }
-                            return Err(error);
-                        }
-                    };
-                    if self.backend_obsolete(&backend)
-                        || !self.pool_accepts_checkout()
-                        || !self.capacity.can_checkout()
-                    {
-                        drop(backend);
-                        drop(login_lock);
-                        continue;
-                    }
-                    drop(login_lock);
+            let login_lock = self.login_serial.lock().await;
+            if self.is_retired() {
+                return Err(closed_error());
+            }
+            if self.is_paused() {
+                drop(login_lock);
+                self.wait_until_available().await?;
+                continue;
+            }
+            if let Some(mut backend) = self.pop_idle() {
+                drop(login_lock);
+                if self.pool_accepts_checkout()
+                    && self.capacity.can_checkout()
+                    && self.reusable(&mut backend).await
+                    && self.pool_accepts_checkout()
+                    && self.capacity.can_checkout()
+                {
                     return Ok(backend);
                 }
-                _ = &mut returned => {}
+                drop(backend);
+                continue;
             }
+            if let Some((error, remaining)) = self.failed_login() {
+                if !self.has_usable_established() && !self.capacity.has_connecting() {
+                    if retrying_failed_login
+                        && txn_startup::is_retryable_backend_login_failure(&error)
+                    {
+                        drop(login_lock);
+                        if !remaining.is_zero() {
+                            self.wait_for_retry_or_backend(remaining).await;
+                        }
+                        continue;
+                    }
+                    if retrying_failed_login {
+                        return Err(error);
+                    }
+                    return Err(cached_login_error(error));
+                }
+                drop(login_lock);
+                self.wait_for_retry_or_backend(remaining).await;
+                continue;
+            }
+            let slot = tokio::select! {
+                slot = self.wait_for_slot(waiter_started, true, true, true) => match slot? {
+                    Some(slot) => slot,
+                    None => {
+                        drop(login_lock);
+                        continue;
+                    }
+                },
+                _ = &mut returned => {
+                    drop(login_lock);
+                    continue;
+                },
+            };
+            if self.is_retired() {
+                drop(slot);
+                return Err(closed_error());
+            }
+            if self.is_paused() {
+                drop(slot);
+                drop(login_lock);
+                self.wait_until_available().await?;
+                continue;
+            }
+            let backend = match self.open(slot, login).await {
+                Ok(backend) => backend,
+                Err(error) => {
+                    drop(login_lock);
+                    if self.is_retired() {
+                        return Err(error);
+                    }
+                    if self.is_paused() {
+                        self.wait_until_available().await?;
+                        continue;
+                    }
+                    if !self.has_usable_established()
+                        && txn_startup::is_retryable_backend_login_failure(&error)
+                    {
+                        retrying_failed_login = true;
+                        if let Some((_, remaining)) = self.failed_login()
+                            && !remaining.is_zero()
+                        {
+                            self.wait_for_retry_or_backend(remaining).await;
+                        }
+                        continue;
+                    }
+                    return Err(error);
+                }
+            };
+            if self.backend_obsolete(&backend)
+                || !self.pool_accepts_checkout()
+                || !self.capacity.can_checkout()
+            {
+                drop(backend);
+                drop(login_lock);
+                continue;
+            }
+            self.cache_welcome_from_backend(&backend);
+            drop(login_lock);
+            return Ok(backend);
         }
     }
 
@@ -798,9 +796,9 @@ impl Pool {
         let idle_returned = self.idle_returned.notified();
         tokio::pin!(idle_returned);
         idle_returned.as_mut().enable();
-        let capacity_changed = self.capacity.changed.notified();
+        let capacity_version = self.capacity.version();
+        let capacity_changed = self.capacity.changed_since(capacity_version);
         tokio::pin!(capacity_changed);
-        capacity_changed.as_mut().enable();
         if !self.state().idle.is_empty() {
             return;
         }
@@ -850,7 +848,25 @@ impl Pool {
         }
         backend.server.set_state(ServerState::Idle);
         state.idle.push_back(backend);
-        Ok(state.welcome.get_or_insert(welcome).clone())
+        let welcome = state.welcome.get_or_insert(welcome).clone();
+        drop(state);
+        self.capacity.notify_changed();
+        Ok(welcome)
+    }
+
+    fn cache_welcome_from_backend(&self, backend: &Backend) {
+        let mut state = self.state();
+        if state.retired || state.paused || backend.generation != state.generation {
+            return;
+        }
+        if state.welcome.is_none() {
+            state.welcome = Some(Arc::new(Welcome::from_frames(
+                &self.tracking,
+                &backend.socket.welcome,
+            )));
+            drop(state);
+            self.capacity.notify_changed();
+        }
     }
 
     fn ensure_maintenance(self: &Arc<Self>) {
@@ -865,13 +881,11 @@ impl Pool {
     }
 
     fn next_idle_deadline(&self) -> Option<Instant> {
+        let timers = self.timer_policy();
         let state = self.state();
-        let dns_period = if self.dns_max_ttl.is_zero() {
-            Duration::from_secs(1)
-        } else {
-            self.dns_max_ttl
-        };
+        let dns_period = self.dns.refresh_period();
         let dns_deadline = Instant::now().checked_add(dns_period);
+        let idle_timeout_cutoff = self.idle_timeout_cutoff(&state.idle, None);
         let liveness_deadline = if state.idle.is_empty() {
             None
         } else {
@@ -881,15 +895,17 @@ impl Pool {
             .idle
             .iter()
             .flat_map(|backend| {
-                let lifetime_deadline = if self.server_lifetime.is_zero() {
+                let lifetime_deadline = if timers.lifetime.is_zero() {
                     backend.used.then_some(backend.created)
                 } else {
-                    backend.created.checked_add(self.server_lifetime)
+                    backend.created.checked_add(timers.lifetime)
                 };
-                let idle_deadline = if self.server_idle_timeout.is_zero() {
+                let idle_deadline = if timers.idle_timeout.is_zero()
+                    || idle_timeout_cutoff.is_some_and(|cutoff| backend.last_used >= cutoff)
+                {
                     None
                 } else {
-                    backend.last_used.checked_add(self.server_idle_timeout)
+                    backend.last_used.checked_add(timers.idle_timeout)
                 };
                 let dns_deadline = backend.dns_lease.as_ref().and(dns_deadline);
                 [
@@ -905,14 +921,17 @@ impl Pool {
     }
 
     fn prune_idle(&self) {
+        let timers = self.timer_policy();
         let mut state = self.state();
         let generation = state.generation;
         let retired = state.retired;
         let paused = state.paused;
+        let idle_timeout_cutoff = self.idle_timeout_cutoff(&state.idle, None);
         state.idle.retain_mut(|backend| {
             backend.generation == generation
-                && !self.lifetime_expired(backend)
-                && !self.expired(backend.last_used, self.server_idle_timeout)
+                && !self.lifetime_expired(backend, &timers)
+                && (!self.expired(backend.last_used, timers.idle_timeout)
+                    || idle_timeout_cutoff.is_some_and(|cutoff| backend.last_used >= cutoff))
                 && !backend.dns_lease.as_ref().is_some_and(DnsLease::is_stale)
                 && !self.capacity.over_limit()
                 && !retired
@@ -940,13 +959,16 @@ impl Pool {
     /// Decides whether an idle backend may serve a new client. The check
     /// query runs when the backend has been idle for `server_check_delay`.
     async fn reusable(&self, backend: &mut Backend) -> bool {
+        let timers = self.timer_policy();
         let usable = {
             let state = self.state();
+            let idle_timeout_cutoff = self.idle_timeout_cutoff(&state.idle, Some(backend));
             !state.retired
                 && !state.paused
                 && backend.generation == state.generation
-                && !self.lifetime_expired(backend)
-                && !self.expired(backend.last_used, self.server_idle_timeout)
+                && !self.lifetime_expired(backend, &timers)
+                && (!self.expired(backend.last_used, timers.idle_timeout)
+                    || idle_timeout_cutoff.is_some_and(|cutoff| backend.last_used >= cutoff))
                 && !backend.dns_lease.as_ref().is_some_and(DnsLease::is_stale)
         };
         if !usable {
@@ -959,7 +981,7 @@ impl Pool {
         let Some(query) = &self.check_query else {
             return true;
         };
-        if !self.check_delay.is_zero() && backend.last_used.elapsed() < self.check_delay {
+        if !timers.check_delay.is_zero() && backend.last_used.elapsed() < timers.check_delay {
             return true;
         }
         backend.check(query).await.is_ok()
@@ -969,23 +991,171 @@ impl Pool {
         self.state().idle.pop_back()
     }
 
+    fn try_acquire_slot(&self, reserve_pool_allowed: bool) -> io::Result<Option<PoolSlot>> {
+        let route = self.route();
+        self.capacity.try_acquire(
+            reserve_pool_allowed,
+            route.limits.max_db_connections,
+            route.limits.max_user_connections,
+        )
+    }
+
+    fn try_acquire_slot_with_admission(
+        &self,
+        reserve_pool_allowed: bool,
+        admission: &CapacityAdmission<'_>,
+    ) -> io::Result<Option<PoolSlot>> {
+        let route = self.route();
+        self.capacity.try_acquire_locked(
+            admission,
+            reserve_pool_allowed,
+            route.limits.max_db_connections,
+            route.limits.max_user_connections,
+        )
+    }
+
+    async fn wait_for_slot(
+        &self,
+        waiter_started: Instant,
+        reserve_pool_allowed: bool,
+        evict_if_needed: bool,
+        prefer_idle: bool,
+    ) -> io::Result<Option<PoolSlot>> {
+        loop {
+            self.wait_until_available().await?;
+            if prefer_idle && !self.state().idle.is_empty() {
+                return Ok(None);
+            }
+            let route = self.route();
+            let reserve_timeout = route.limits.reserve_pool_timeout;
+            let welcome_ready = self.welcome().is_some();
+            let reserve_enabled = welcome_ready
+                && reserve_pool_allowed
+                && route.pool_size != 0
+                && route.limits.reserve_pool_size != 0
+                && !reserve_timeout.is_zero()
+                && waiter_started.elapsed() >= reserve_timeout;
+            let capacity_version = self.capacity.version();
+            let slot = {
+                let admission = self.capacity.admission();
+                loop {
+                    if let Some(slot) =
+                        self.try_acquire_slot_with_admission(reserve_enabled, &admission)?
+                    {
+                        break Some(slot);
+                    }
+
+                    if !evict_if_needed {
+                        break None;
+                    }
+
+                    let pressure = self.capacity.pressure(
+                        reserve_enabled,
+                        route.limits.max_db_connections,
+                        route.limits.max_user_connections,
+                    );
+                    if pressure.local_pool_full {
+                        if !prefer_idle
+                            && let Some(oldest) =
+                                self.oldest_idle_for(Some(&route.name), Some(&route.user))
+                            && self.evict_oldest_idle_at(oldest).is_some()
+                        {
+                            continue;
+                        }
+                        break None;
+                    }
+
+                    if pressure.database_full
+                        && let Some(age) = if prefer_idle {
+                            self.control.evict_oldest_idle_for_database_excluding(
+                                &route.name,
+                                self.capacity.id(),
+                            )
+                        } else {
+                            self.control.evict_oldest_idle_for_database(&route.name)
+                        }
+                    {
+                        log(
+                            Level::Log,
+                            format!(
+                                "{}: closing because: evicted for max_db_connections (age {:.3}s)",
+                                route.name,
+                                age.as_secs_f64()
+                            ),
+                        );
+                        continue;
+                    }
+
+                    if pressure.user_full
+                        && let Some(age) = if prefer_idle {
+                            self.control.evict_oldest_idle_for_user_excluding(
+                                &route.user,
+                                self.capacity.id(),
+                            )
+                        } else {
+                            self.control.evict_oldest_idle_for_user(&route.user)
+                        }
+                    {
+                        log(
+                            Level::Log,
+                            format!(
+                                "{}: closing because: evicted for max_user_connections (age {:.3}s)",
+                                route.name,
+                                age.as_secs_f64()
+                            ),
+                        );
+                        continue;
+                    }
+
+                    break None;
+                }
+            };
+            if let Some(slot) = slot {
+                if slot.is_reserve_pool() {
+                    log(
+                        Level::Log,
+                        format!("{}: taking connection from reserve_pool", route.name),
+                    );
+                }
+                return Ok(Some(slot));
+            }
+
+            let changed = self.capacity.changed_since(capacity_version);
+            tokio::pin!(changed);
+            let reserve_deadline = (welcome_ready
+                && reserve_pool_allowed
+                && route.pool_size != 0
+                && route.limits.reserve_pool_size != 0
+                && !reserve_timeout.is_zero())
+            .then(|| waiter_started.checked_add(reserve_timeout))
+            .flatten()
+            .filter(|deadline| *deadline > Instant::now());
+            if !reserve_enabled && let Some(deadline) = reserve_deadline {
+                tokio::select! {
+                    _ = &mut changed => {},
+                    _ = sleep_until(tokio::time::Instant::from_std(deadline)) => {},
+                }
+            } else {
+                changed.await;
+            }
+        }
+    }
+
     /// Takes a slot for a fresh login. When every slot is held, the oldest idle
     /// backend is closed to free one, because a fresh login needs its own
     /// startup from PostgreSQL.
     async fn reserve_slot(&self) -> io::Result<PoolSlot> {
+        let waiter_started = Instant::now();
         loop {
-            self.wait_until_available().await?;
-            if let Some(slot) = self.capacity.try_acquire()? {
-                return Ok(slot);
+            let returned = self.idle_returned.notified();
+            tokio::pin!(returned);
+            returned.as_mut().enable();
+            tokio::select! {
+                slot = self.wait_for_slot(waiter_started, false, true, false) => {
+                    return slot?.ok_or_else(closed_error);
+                }
+                _ = &mut returned => self.wait_until_available().await?,
             }
-            let oldest = self.state().idle.pop_front();
-            drop(oldest);
-            let slot = self.capacity.acquire().await?;
-            if self.is_paused() {
-                drop(slot);
-                continue;
-            }
-            return Ok(slot);
         }
     }
 
@@ -1025,18 +1195,60 @@ impl Pool {
             (state.generation, host_index, server)
         };
         let host = route.hosts[host_index].clone();
-        let connect = txn_startup::connect(&route, login, host_index);
-        let result = if self.server_connect_timeout.is_zero() {
-            connect.await
-        } else {
-            match timeout(self.server_connect_timeout, connect).await {
-                Ok(result) => result,
-                Err(_) => Err(io::Error::new(
-                    io::ErrorKind::TimedOut,
-                    "timed out connecting to PostgreSQL",
-                )),
-            }
+        let mut connected = false;
+        let result = {
+            let mut connect = Box::pin(async {
+                let addresses = if host.host.starts_with('/') {
+                    Ok(Vec::new())
+                } else {
+                    self.dns.resolve(&host.host, host.port).await
+                };
+                txn_startup::connect_with_addresses(
+                    &route,
+                    login,
+                    host_index,
+                    addresses,
+                    &mut connected,
+                )
+                .await
+            });
+            let result = loop {
+                let timer_changed = self.idle_returned.notified();
+                tokio::pin!(timer_changed);
+                timer_changed.as_mut().enable();
+                let connect_timeout = self.timer_policy().connect_timeout;
+                let deadline = (!connect_timeout.is_zero())
+                    .then(|| attempt_started.checked_add(connect_timeout))
+                    .flatten();
+                match deadline {
+                    Some(deadline) => {
+                        tokio::select! {
+                            result = &mut connect => break Some(result),
+                            _ = &mut timer_changed => continue,
+                            _ = sleep_until(tokio::time::Instant::from_std(deadline)) => break None,
+                        }
+                    }
+                    None => {
+                        tokio::select! {
+                            result = &mut connect => break Some(result),
+                            _ = &mut timer_changed => continue,
+                        }
+                    }
+                }
+            };
+            drop(connect);
+            result
         };
+        let result = result.unwrap_or_else(|| {
+            Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                if connected {
+                    "connect timeout"
+                } else {
+                    "connect failed: timed out connecting to PostgreSQL"
+                },
+            ))
+        });
         let socket = match result {
             Ok(socket) => socket,
             Err(error) => {
@@ -1062,7 +1274,8 @@ impl Pool {
                     );
                 } else if txn_startup::is_retryable_backend_login_failure(&error) {
                     let reason = error.to_string();
-                    let reason = if reason.contains("connect failed") {
+                    let reason = if reason.contains("connect failed") || reason == "connect timeout"
+                    {
                         reason
                     } else {
                         format!("connect failed: {reason}")
@@ -1104,7 +1317,7 @@ impl Pool {
             };
             log(Level::Log, message);
         }
-        let dns_lease = self.dns.watch(&host.host, peer, self.dns_max_ttl);
+        let dns_lease = self.dns.watch(&host.host, peer);
         if let Some(lease) = &dns_lease {
             server.set_dns_staleness(lease.staleness());
         }
@@ -1133,11 +1346,11 @@ impl Pool {
         !limit.is_zero() && since.elapsed() >= limit
     }
 
-    fn lifetime_expired(&self, backend: &Backend) -> bool {
-        if self.server_lifetime.is_zero() {
+    fn lifetime_expired(&self, backend: &Backend, timers: &TimerPolicy) -> bool {
+        if timers.lifetime.is_zero() {
             backend.used
         } else {
-            self.expired(backend.created, self.server_lifetime)
+            self.expired(backend.created, timers.lifetime)
         }
     }
 
@@ -1154,6 +1367,209 @@ impl Pool {
 
     pub(crate) fn route_snapshot(&self) -> Route {
         self.route()
+    }
+
+    pub(crate) fn cancel_capacity(&self) -> Arc<CancelCapacity> {
+        Arc::clone(&self.cancel_capacity)
+    }
+
+    pub(crate) fn capacity_id(&self) -> u64 {
+        self.capacity.id()
+    }
+
+    pub(crate) fn keeps_min_pool_size(&self) -> bool {
+        let route = self.route();
+        route.limits.forced_user && route.limits.min_pool_size != 0
+    }
+
+    /// Starts a nonblocking warm-up task when the pool must maintain its minimum.
+    pub(crate) fn maintain_min_pool_size(self: &Arc<Self>, login: Arc<Login>) {
+        let route = self.route();
+        let target = self.min_pool_target(&route);
+        if target == 0 || (!route.limits.forced_user && !self.has_min_pool_clients(&route)) {
+            return;
+        }
+        let login = if route.limits.forced_user {
+            Arc::new(Login::for_route(&route))
+        } else {
+            *self
+                .min_pool_login
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner) = Some(Arc::clone(&login));
+            login
+        };
+        self.schedule_min_pool_warmup(login);
+    }
+
+    /// Schedules another warm-up with the authenticated login retained by a
+    /// non-forced pool. The saved login keeps SCRAM pass-through keys.
+    pub(crate) fn maintain_min_pool_size_from_saved_login(self: &Arc<Self>) {
+        let route = self.route();
+        if route.limits.forced_user
+            || self.min_pool_target(&route) == 0
+            || !self.has_min_pool_clients(&route)
+        {
+            return;
+        }
+        let login = self
+            .min_pool_login
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        if let Some(login) = login {
+            self.schedule_min_pool_warmup(login);
+        }
+    }
+
+    fn schedule_min_pool_warmup(self: &Arc<Self>, login: Arc<Login>) {
+        if self
+            .min_pool_opening
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return;
+        }
+        self.ensure_maintenance();
+        let pool = Arc::clone(self);
+        tokio::spawn(async move {
+            if let Err(error) = pool.warm_min_pool_size(&login).await
+                && !pool.is_paused()
+                && !pool.is_retired()
+            {
+                log(
+                    Level::Warning,
+                    format!(
+                        "{}: min_pool_size connection failed: {error}",
+                        pool.route().name
+                    ),
+                );
+            }
+            pool.min_pool_opening.store(false, Ordering::Release);
+        });
+    }
+
+    async fn warm_min_pool_size(&self, login: &Login) -> io::Result<()> {
+        self.wait_until_available().await?;
+        let _login_lock = self.login_serial.lock().await;
+        self.wait_until_available().await?;
+        if let Some((_, remaining)) = self.failed_login()
+            && !remaining.is_zero()
+        {
+            return Ok(());
+        }
+
+        if self.welcome().is_none() {
+            let Some(slot) = self.try_acquire_slot(false)? else {
+                return Ok(());
+            };
+            let backend = self.open(slot, login).await?;
+            let welcome = Arc::new(Welcome::from_frames(
+                &self.tracking,
+                &backend.socket.welcome,
+            ));
+            if self.store_initial_backend(backend, welcome).is_err() {
+                return Ok(());
+            }
+        }
+
+        loop {
+            let route = self.route();
+            let target = self.min_pool_target(&route);
+            if target == 0
+                || (!route.limits.forced_user && !self.has_min_pool_clients(&route))
+                || self.is_retired()
+                || self.is_paused()
+                || self.capacity.allocated() >= target
+            {
+                break;
+            }
+            let Some(slot) = self.try_acquire_slot(false)? else {
+                break;
+            };
+            let backend = self.open(slot, login).await?;
+            if self.backend_obsolete(&backend) {
+                drop(backend);
+                break;
+            }
+            self.return_clean_backend(backend);
+        }
+        Ok(())
+    }
+
+    fn min_pool_target(&self, route: &Route) -> usize {
+        if route.pool_size == 0 {
+            0
+        } else {
+            route.limits.min_pool_size.min(route.pool_size)
+        }
+    }
+
+    fn has_min_pool_clients(&self, route: &Route) -> bool {
+        self.control.has_clients_for_pool(&route.name, &route.user)
+    }
+
+    fn idle_timeout_cutoff(
+        &self,
+        idle: &VecDeque<Backend>,
+        additional: Option<&Backend>,
+    ) -> Option<Instant> {
+        let minimum = self.route().limits.min_pool_size;
+        if minimum == 0 {
+            return None;
+        }
+        let idle_count = idle.len() + usize::from(additional.is_some());
+        let preserve = minimum
+            .saturating_sub(self.capacity.allocated().saturating_sub(idle_count))
+            .min(idle_count);
+        if preserve == 0 {
+            return None;
+        }
+        let mut last_used = idle
+            .iter()
+            .map(|backend| backend.last_used)
+            .collect::<Vec<_>>();
+        last_used.extend(additional.map(|backend| backend.last_used));
+        last_used.sort_unstable();
+        last_used
+            .get(last_used.len().saturating_sub(preserve))
+            .copied()
+    }
+
+    pub(crate) fn oldest_idle_for(
+        &self,
+        database: Option<&str>,
+        user: Option<&str>,
+    ) -> Option<Instant> {
+        let route = self.route();
+        if database.is_some_and(|name| route.name != name)
+            || user.is_some_and(|name| route.user != name)
+        {
+            return None;
+        }
+        self.state()
+            .idle
+            .iter()
+            .map(|backend| backend.last_used)
+            .min()
+    }
+
+    pub(crate) fn evict_oldest_idle_at(&self, oldest: Instant) -> Option<Duration> {
+        let backend = {
+            let mut state = self.state();
+            let (index, _) = state
+                .idle
+                .iter()
+                .enumerate()
+                .min_by_key(|(_, backend)| backend.last_used)?;
+            if state.idle[index].last_used != oldest {
+                return None;
+            }
+            state.idle.remove(index)?
+        };
+        let age = backend.created.elapsed();
+        drop(backend);
+        self.idle_returned.notify_waiters();
+        Some(age)
     }
 
     fn clear_route_password(&self) {
@@ -1256,49 +1672,6 @@ fn cached_login_error(error: io::Error) -> io::Error {
     ))
 }
 
-/// Reads a non-negative duration in seconds. A missing key uses the default.
-pub fn duration_option(
-    options: &HashMap<String, String>,
-    name: &str,
-    default: Duration,
-) -> io::Result<Duration> {
-    let Some(value) = options.get(name) else {
-        return Ok(default);
-    };
-    let seconds = value.parse::<f64>().map_err(|_| {
-        io::Error::new(
-            io::ErrorKind::InvalidInput,
-            format!("{name} must be a non-negative number of seconds"),
-        )
-    })?;
-    if !seconds.is_finite() || seconds < 0.0 {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            format!("{name} must be a non-negative number of seconds"),
-        ));
-    }
-    Duration::try_from_secs_f64(seconds).map_err(|_| {
-        io::Error::new(
-            io::ErrorKind::InvalidInput,
-            format!("{name} is outside the supported duration range"),
-        )
-    })
-}
-
-fn bool_option(options: &HashMap<String, String>, name: &str, default: bool) -> io::Result<bool> {
-    let Some(value) = options.get(name) else {
-        return Ok(default);
-    };
-    match value.to_ascii_lowercase().as_str() {
-        "1" | "yes" | "true" | "on" => Ok(true),
-        "0" | "no" | "false" | "off" => Ok(false),
-        _ => Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            format!("{name} must be a boolean value"),
-        )),
-    }
-}
-
 fn reset_query_clears_prepared_statements(query: &[u8]) -> bool {
     std::str::from_utf8(query).is_ok_and(|query| {
         query.split(';').any(|statement| {
@@ -1325,6 +1698,7 @@ mod tests {
 
     fn route(pool_size: usize) -> Route {
         Route {
+            limits: Default::default(),
             name: "app".to_owned(),
             host: "127.0.0.1".to_owned(),
             database: "appdb".to_owned(),
@@ -1344,6 +1718,14 @@ mod tests {
         }
     }
 
+    fn limited_route(user: &str, pool_size: usize, max_db_connections: usize) -> Route {
+        let mut route = route(pool_size);
+        route.name = "p2".to_owned();
+        route.user = user.to_owned();
+        route.limits.max_db_connections = max_db_connections;
+        route
+    }
+
     fn backend(pool: &Pool) -> Backend {
         let (stream, _peer) = tokio::io::duplex(64);
         backend_with_stream(pool, Box::new(stream))
@@ -1357,7 +1739,7 @@ mod tests {
     fn backend_with_stream(pool: &Pool, stream: BoxStream) -> Backend {
         let (reader, writer) = tokio::io::split(stream);
         let route = pool.route();
-        let mut slot = pool.capacity.try_acquire().unwrap().unwrap();
+        let mut slot = pool.try_acquire_slot(false).unwrap().unwrap();
         slot.mark_established();
         Backend {
             socket: BackendSocket {
@@ -1422,14 +1804,149 @@ mod tests {
         let pool = Pool::new(route(2), Control::new()).unwrap();
         let first = backend(&pool);
         let second = backend(&pool);
-        assert!(pool.capacity.try_acquire().unwrap().is_none());
+        assert!(pool.try_acquire_slot(false).unwrap().is_none());
 
         pool.release(first).await;
-        assert!(pool.capacity.try_acquire().unwrap().is_none());
+        assert!(pool.try_acquire_slot(false).unwrap().is_none());
         drop(pool.pop_idle());
-        assert!(pool.capacity.try_acquire().unwrap().is_some());
+        assert!(pool.try_acquire_slot(false).unwrap().is_some());
 
         drop(second);
+    }
+
+    #[tokio::test]
+    async fn full_local_pool_does_not_evict_for_an_aggregate_limit() {
+        let control = Control::new();
+        let source_pools = (0..4)
+            .map(|index| {
+                let pool = Arc::new(
+                    Pool::new(
+                        limited_route(&format!("source_{index}"), 2, 4),
+                        control.clone(),
+                    )
+                    .unwrap(),
+                );
+                control.register_pool(Arc::downgrade(&pool));
+                pool.return_clean_backend(backend(&pool));
+                pool
+            })
+            .collect::<Vec<_>>();
+        let target = Arc::new(Pool::new(limited_route("target", 1, 4), control.clone()).unwrap());
+        control.register_pool(Arc::downgrade(&target));
+
+        let _replacement = target
+            .wait_for_slot(Instant::now(), false, true, true)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(control.backend_connections_for_database("p2"), 4);
+
+        assert!(
+            timeout(
+                Duration::from_millis(20),
+                target.wait_for_slot(Instant::now(), false, true, true),
+            )
+            .await
+            .is_err()
+        );
+        assert_eq!(control.backend_connections_for_database("p2"), 4);
+        drop(source_pools);
+    }
+
+    #[tokio::test]
+    async fn acquire_waits_for_pool_login_before_aggregate_eviction() {
+        let control = Control::new();
+        let source_pools = (0..4)
+            .map(|index| {
+                let pool = Arc::new(
+                    Pool::new(
+                        limited_route(&format!("source_{index}"), 2, 4),
+                        control.clone(),
+                    )
+                    .unwrap(),
+                );
+                control.register_pool(Arc::downgrade(&pool));
+                pool.return_clean_backend(backend(&pool));
+                pool
+            })
+            .collect::<Vec<_>>();
+        let target = Arc::new(Pool::new(limited_route("target", 2, 4), control.clone()).unwrap());
+        control.register_pool(Arc::downgrade(&target));
+        let login = client_login().await;
+        let login_lock = target.login_serial.lock().await;
+        let acquiring = {
+            let target = Arc::clone(&target);
+            tokio::spawn(async move { target.acquire(&login).await })
+        };
+
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        let idle_count = source_pools
+            .iter()
+            .map(|pool| pool.state().idle.len())
+            .sum::<usize>();
+        acquiring.abort();
+        let _ = acquiring.await;
+        drop(login_lock);
+
+        assert_eq!(idle_count, 4);
+        assert_eq!(control.backend_connections_for_database("p2"), 4);
+    }
+
+    #[tokio::test]
+    async fn reserve_pool_waits_for_welcome_and_reserve_timeout() {
+        let mut route = route(1);
+        route.limits.reserve_pool_size = 1;
+        route.limits.reserve_pool_timeout = Duration::from_millis(10);
+        let pool = Pool::new(route, Control::new()).unwrap();
+        let _base_slot = pool.try_acquire_slot(false).unwrap().unwrap();
+        let waiter_started = Instant::now();
+
+        assert!(
+            timeout(
+                Duration::from_millis(30),
+                pool.wait_for_slot(waiter_started, true, false, false),
+            )
+            .await
+            .is_err()
+        );
+        assert_eq!(pool.capacity.allocated(), 1);
+
+        let welcome = Welcome::from_frames(pool.tracking(), &[frame(b'Z', b"I").unwrap()]);
+        pool.state().welcome = Some(Arc::new(welcome));
+        let reserve = pool
+            .wait_for_slot(waiter_started, true, false, false)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(reserve.is_reserve_pool());
+    }
+
+    #[tokio::test]
+    async fn increasing_aggregate_limit_wakes_cancel_waiter() {
+        let mut route = route(0);
+        route.limits.max_db_connections = 1;
+        let pool = Arc::new(Pool::new(route, Control::new()).unwrap());
+        let normal_slot = pool.try_acquire_slot(false).unwrap().unwrap();
+        let capacity = pool.cancel_capacity();
+        let waiter = tokio::spawn(async move {
+            capacity
+                .acquire_until(Some(Instant::now() + Duration::from_secs(1)))
+                .await
+        });
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        assert!(!waiter.is_finished());
+
+        let mut route = pool.route();
+        route.limits.max_db_connections = 2;
+        pool.reconfigure(&route);
+
+        let permit = timeout(Duration::from_millis(200), waiter)
+            .await
+            .expect("limit reload should wake the cancel waiter")
+            .unwrap()
+            .unwrap();
+        drop(permit);
+        drop(normal_slot);
     }
 
     #[tokio::test]
@@ -1445,7 +1962,22 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn idle_release_wakes_checkout_when_maintenance_is_waiting() {
-        let pool = Arc::new(Pool::new(route(1), Control::new()).unwrap());
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let mut route = route(1);
+        route.host = address.ip().to_string();
+        route.port = address.port();
+        route.hosts = vec![crate::txn_config::BackendHost {
+            host: address.ip().to_string(),
+            port: address.port(),
+        }];
+        route
+            .options
+            .insert("server_tls_sslmode".to_owned(), "disable".to_owned());
+        route.server_tls = crate::txn_tls::ServerTlsConfig::load(&route.options).unwrap();
+        let pool = Arc::new(Pool::new(route, Control::new()).unwrap());
         let (backend, _peer) = backend_with_peer(&pool);
         pool.ensure_maintenance();
         tokio::time::sleep(Duration::from_millis(10)).await;
@@ -1456,11 +1988,16 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(10)).await;
         pool.release(backend).await;
 
-        let backend = timeout(Duration::from_secs(1), checkout)
-            .await
-            .expect("checkout must wake when the server becomes idle")
-            .unwrap()
-            .unwrap();
+        let backend = tokio::select! {
+            result = timeout(Duration::from_secs(1), checkout) => result
+                .expect("checkout must wake when the server becomes idle")
+                .unwrap()
+                .unwrap(),
+            accepted = listener.accept() => {
+                panic!("ordinary checkout opened a new backend instead of reusing the idle one: {accepted:?}");
+            }
+        };
+        assert_eq!(backend.backend_key.process_id, 1);
         drop(backend);
     }
 
@@ -1484,13 +2021,13 @@ mod tests {
 
         pool.resize(2);
         pool.resize(4);
-        assert!(pool.capacity.try_acquire().unwrap().is_none());
+        assert!(pool.try_acquire_slot(false).unwrap().is_none());
 
         drop(active.pop());
-        assert!(pool.capacity.try_acquire().unwrap().is_none());
+        assert!(pool.try_acquire_slot(false).unwrap().is_none());
 
         drop(active.pop());
-        assert!(pool.capacity.try_acquire().unwrap().is_some());
+        assert!(pool.try_acquire_slot(false).unwrap().is_some());
     }
 
     #[tokio::test]
@@ -1722,6 +2259,10 @@ mod tests {
                 .unwrap_or_else(PoisonError::into_inner),
             Duration::ZERO
         );
-        assert_eq!(pool.capacity.state().limit, 3);
+        let mut slots = (0..3)
+            .map(|_| pool.try_acquire_slot(false).unwrap().unwrap())
+            .collect::<Vec<_>>();
+        assert!(pool.try_acquire_slot(false).unwrap().is_none());
+        slots.clear();
     }
 }
