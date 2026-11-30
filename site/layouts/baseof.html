@@ -1,0 +1,33 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>{{ if not .IsHome }}{{ partial "title.html" . }} · {{ end }}pgbrouncer</title>
+  <link rel="stylesheet" href="{{ "docs.css" | relURL }}">
+</head>
+<body>
+  <a class="skip" href="#content">Skip to content</a>
+  <header><div class="bar">
+    <a class="brand" href="{{ site.Home.RelPermalink }}">pgbrouncer</a>
+    <a href="{{ site.Params.repository }}">Source on GitHub</a>
+  </div></header>
+  <div class="layout">
+    <nav aria-label="Documentation">
+      {{ range slice "reference" "how-to" "design" }}
+        {{ with site.GetPage . }}
+          <div class="group">
+            <a class="section" href="{{ .RelPermalink }}"{{ if eq $ . }} aria-current="page"{{ end }}>{{ partial "title.html" . }}</a>
+            {{ if and $.IsPage (eq $.Section .Section) }}
+              <ul>{{ range .RegularPages }}
+                <li><a href="{{ .RelPermalink }}"{{ if eq $ . }} aria-current="page"{{ end }}>{{ partial "title.html" . }}</a></li>
+              {{ end }}</ul>
+            {{ end }}
+          </div>
+        {{ end }}
+      {{ end }}
+    </nav>
+    <main id="content" tabindex="-1">{{ block "main" . }}{{ .Content }}{{ end }}</main>
+  </div>
+</body>
+</html>

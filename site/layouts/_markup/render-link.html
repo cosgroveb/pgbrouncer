@@ -1,0 +1,22 @@
+{{- $url := urls.Parse .Destination -}}
+{{- $href := .Destination -}}
+{{- if and (not $url.IsAbs) (not $url.Host) $url.Path -}}
+  {{- $source := "README.md" -}}
+  {{- if not .Page.IsHome }}{{ $source = path.Join "docs" .Page.File.Path }}{{ end -}}
+  {{- $target := path.Join (path.Dir $source) $url.Path -}}
+  {{- if eq $target "README.md" -}}
+    {{- $href = site.Home.RelPermalink -}}
+  {{- else if and (hasPrefix $target "docs/") (eq (path.Ext $target) ".md") -}}
+    {{- with site.GetPage (strings.TrimPrefix "docs/" $target) -}}
+      {{- $href = .RelPermalink -}}
+    {{- else -}}
+      {{- errorf "%s: missing documentation page %s" $source $target -}}
+    {{- end -}}
+  {{- else -}}
+    {{- if not (fileExists $target) }}{{ errorf "%s: missing repository file %s" $source $target }}{{ end -}}
+    {{- $href = printf "%s/blob/%s/%s" site.Params.repository site.Params.revision $target -}}
+  {{- end -}}
+  {{- with $url.RawQuery }}{{ $href = printf "%s?%s" $href . }}{{ end -}}
+  {{- with $url.EscapedFragment }}{{ $href = printf "%s#%s" $href . }}{{ end -}}
+{{- end -}}
+<a href="{{ $href }}"{{ with .Title }} title="{{ . }}"{{ end }}>{{ .Text }}</a>

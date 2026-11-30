@@ -1,0 +1,6 @@
+{{ define "main" }}
+  <h1 id="{{ partial "title.html" . | anchorize }}">{{ partial "title.html" . }}</h1>
+  <ul>{{ range .RegularPages }}
+    <li><a href="{{ .RelPermalink }}">{{ partial "title.html" . }}</a></li>
+  {{ end }}</ul>
+{{ end }}

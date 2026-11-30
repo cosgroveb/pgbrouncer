@@ -1,0 +1,27 @@
+baseURL = "https://pgbrouncer.pages.dev/"
+title = "pgbrouncer"
+disableKinds = ["taxonomy", "term", "RSS"]
+disableHugoGeneratorInject = true
+resourceDir = "target/hugo-resources"
+noBuildLock = true
+
+[params]
+repository = "https://github.com/cosgroveb/pgbrouncer"
+revision = "main"
+
+[module]
+  [[module.mounts]]
+  source = "README.md"
+  target = "content/_index.md"
+  [[module.mounts]]
+  source = "docs"
+  target = "content"
+  [[module.mounts]]
+  source = "site/layouts"
+  target = "layouts"
+  [[module.mounts]]
+  source = "site/static"
+  target = "static"
+
+[markup.highlight]
+codeFences = false

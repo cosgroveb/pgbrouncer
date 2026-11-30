@@ -1,0 +1,7 @@
+{{- $title := .Title -}}
+{{- if .IsSection -}}
+  {{- $title = index (dict "reference" "Reference" "how-to" "How-to guides" "design" "Design") .Section | default .Title -}}
+{{- else if .RawContent -}}
+  {{- $title = strings.TrimPrefix "# " (index (split .RawContent "\n") 0) -}}
+{{- end -}}
+{{- return $title -}}
