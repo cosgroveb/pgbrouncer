@@ -1,0 +1,2 @@
+# Preserve the upstream font license verbatim.
+site/static/fonts/LICENSE.txt -text whitespace=-blank-at-eol,cr-at-eol

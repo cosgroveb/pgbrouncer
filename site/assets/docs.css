@@ -1,0 +1,18 @@
+:root { color-scheme: dark; }
+
+.site-main { overflow-wrap: anywhere; }
+pre { overflow-wrap: normal; }
+th code, td code { white-space: nowrap; }
+.table-scroll { max-width: 100%; overflow-x: auto; margin-bottom: 1rem; }
+.align-right { text-align: right; }
+.align-center { text-align: center; }
+
+.site-nav a[aria-current],
+.section-pages a[aria-current] { text-decoration: underline; }
+.section-pages { margin-top: 2rem; }
+.section-pages summary { color: var(--ink-soft); cursor: pointer; }
+.section-pages ul { margin-top: .5rem; }
+
+.skip { position: absolute; left: -9999px; }
+.skip:focus { top: .5rem; left: .5rem; padding: .4rem; background: var(--bg-soft); }
+:where(summary, .table-scroll):focus-visible { outline: 1px solid var(--ink-dim); outline-offset: 3px; }

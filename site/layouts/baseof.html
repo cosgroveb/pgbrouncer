@@ -4,30 +4,37 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width,initial-scale=1">
   <title>{{ if not .IsHome }}{{ partial "title.html" . }} · {{ end }}pgbrouncer</title>
-  <link rel="stylesheet" href="{{ "docs.css" | relURL }}">
+  <link rel="preload" href="{{ "fonts/TerminessNerdFontMono-Regular.ttf" | relURL }}" as="font" type="font/ttf" crossorigin>
+  {{ $css := slice (resources.Get "blog.css") (resources.Get "docs.css") | resources.Concat "docs.css" | fingerprint }}
+  <link rel="stylesheet" href="{{ $css.RelPermalink }}">
 </head>
 <body>
   <a class="skip" href="#content">Skip to content</a>
-  <header><div class="bar">
-    <a class="brand" href="{{ site.Home.RelPermalink }}">pgbrouncer</a>
-    <a href="{{ site.Params.repository }}">Source on GitHub</a>
-  </div></header>
-  <div class="layout">
-    <nav aria-label="Documentation">
-      {{ range slice "reference" "how-to" "design" }}
-        {{ with site.GetPage . }}
-          <div class="group">
-            <a class="section" href="{{ .RelPermalink }}"{{ if eq $ . }} aria-current="page"{{ end }}>{{ partial "title.html" . }}</a>
-            {{ if and $.IsPage (eq $.Section .Section) }}
-              <ul>{{ range .RegularPages }}
-                <li><a href="{{ .RelPermalink }}"{{ if eq $ . }} aria-current="page"{{ end }}>{{ partial "title.html" . }}</a></li>
-              {{ end }}</ul>
+  <div class="container">
+    <header class="site-header">
+      <a class="site-title" href="{{ site.Home.RelPermalink }}">pgbrouncer</a>
+      <nav class="site-nav" aria-label="Documentation">
+        <ul>
+          {{ range slice "reference" "how-to" "design" }}
+            {{ with site.GetPage . }}
+              <li><a href="{{ .RelPermalink }}"{{ if eq $ . }} aria-current="page"{{ else if eq $.Section .Section }} aria-current="location"{{ end }}>{{ partial "title.html" . }}</a></li>
             {{ end }}
-          </div>
-        {{ end }}
+          {{ end }}
+          <li><a href="{{ site.Params.repository }}">Source on GitHub</a></li>
+        </ul>
+      </nav>
+    </header>
+    <main class="site-main" id="content" tabindex="-1">{{ block "main" . }}{{ .Content }}{{ end }}</main>
+    {{ if .IsPage }}
+      {{ with .CurrentSection }}
+        <details class="section-pages">
+          <summary>Pages in {{ partial "title.html" . }}</summary>
+          <ul>{{ range .RegularPages }}
+            <li><a href="{{ .RelPermalink }}"{{ if eq $ . }} aria-current="page"{{ end }}>{{ partial "title.html" . }}</a></li>
+          {{ end }}</ul>
+        </details>
       {{ end }}
-    </nav>
-    <main id="content" tabindex="-1">{{ block "main" . }}{{ .Content }}{{ end }}</main>
+    {{ end }}
   </div>
 </body>
 </html>

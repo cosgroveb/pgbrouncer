@@ -17,6 +17,9 @@ revision = "main"
   source = "docs"
   target = "content"
   [[module.mounts]]
+  source = "site/assets"
+  target = "assets"
+  [[module.mounts]]
   source = "site/layouts"
   target = "layouts"
   [[module.mounts]]
