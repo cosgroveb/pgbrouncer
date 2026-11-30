@@ -31,9 +31,10 @@ jobs:
           tar -xzf "$RUNNER_TEMP/hugo.tar.gz" -C "$RUNNER_TEMP" hugo
           "$RUNNER_TEMP/hugo" --config site/hugo.toml --destination target/docs-site --panicOnWarning
           python3 site/check_links.py target/docs-site
-      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
         with:
           node-version: 22
+          package-manager-cache: false
       - name: Install Wrangler
         run: npm install --prefix "$RUNNER_TEMP/wrangler" --no-save wrangler@4.162.0
       - name: Deploy to Cloudflare Pages
