@@ -11,7 +11,7 @@ use std::io::{self, Write};
 use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
-use std::sync::{Mutex, MutexGuard, RwLock};
+use std::sync::{Arc, Mutex, MutexGuard, RwLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde::Deserialize;
@@ -23,23 +23,48 @@ const DEFAULT_LISTEN_PORT: u16 = 6432;
 const DEFAULT_UNIX_SOCKET_DIR: &str = "/tmp";
 const DEFAULT_UNIX_SOCKET_MODE: u32 = 0o700;
 const DEFAULT_POOL_SIZE: usize = 20;
-const DEFAULT_POOL_MODE: &str = "session";
+const DEFAULT_POOL_MODE: &str = "transaction";
+const DEFAULT_MAX_CLIENT_CONN: usize = 100;
 const DEFAULT_BACKEND_HOST: &str = "/tmp";
 const DEFAULT_BACKEND_PORT: u16 = 5432;
 const DEFAULT_SERVER_LOGIN_RETRY: Duration = Duration::from_secs(15);
+const DEFAULT_CLIENT_LOGIN_TIMEOUT: Duration = Duration::from_secs(60);
+const DEFAULT_SERVER_CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 const POOL_MODES: &[&str] = &["session", "transaction", "statement"];
-const PATH_SETTINGS: &[&str] = &["logfile", "pidfile", "auth_file", "unix_socket_dir"];
+const PATH_SETTINGS: &[&str] = &[
+    "logfile",
+    "pidfile",
+    "auth_file",
+    "auth_hba_file",
+    "unix_socket_dir",
+    "server_tls_ca_file",
+    "server_tls_cert_file",
+    "server_tls_key_file",
+];
 const CONNECTION_SETTINGS: &[&str] = &["host", "port", "dbname", "user", "password"];
+const UNSUPPORTED_CLIENT_TLS_SETTINGS: &[&str] = &[
+    "client_tls_ca_file",
+    "client_tls_cert_file",
+    "client_tls_ciphers",
+    "client_tls_dheparams",
+    "client_tls_ecdhcurve",
+    "client_tls_key_file",
+    "client_tls13_ciphers",
+];
 const POOL_SETTINGS: &[&str] = &[
     "application_name",
     "client_encoding",
     "connect_query",
+    "dns_max_ttl",
+    "dns_nxdomain_ttl",
     "datestyle",
     "ignore_startup_parameters",
+    "load_balance_hosts",
     "pool_mode",
     "query_wait_timeout",
     "server_check_delay",
     "server_check_query",
+    "server_connect_timeout",
     "server_idle_timeout",
     "server_lifetime",
     "server_reset_query",
@@ -51,6 +76,7 @@ const POOL_SETTINGS: &[&str] = &[
     "server_tls_key_file",
     "server_tls_protocols",
     "server_tls_sslmode",
+    "target_session_attrs",
     "timezone",
     "track_extra_parameters",
 ];
@@ -93,6 +119,7 @@ const GLOBAL_SETTINGS: &[&str] = &[
     "listen_addr",
     "listen_backlog",
     "listen_port",
+    "load_balance_hosts",
     "log_connections",
     "log_disconnections",
     "log_pooler_errors",
@@ -151,6 +178,7 @@ const GLOBAL_SETTINGS: &[&str] = &[
     "tcp_socket_buffer",
     "tcp_user_timeout",
     "track_extra_parameters",
+    "target_session_attrs",
     "transaction_timeout",
     "unix_socket_dir",
     "unix_socket_group",
@@ -180,6 +208,7 @@ const DATABASE_SETTINGS: &[&str] = &[
     "max_db_client_connections",
     "server_lifetime",
     "load_balance_hosts",
+    "target_session_attrs",
     "pool_mode",
     "connect_query",
     "application_name",
@@ -202,7 +231,7 @@ const USER_SETTINGS: &[&str] = &[
 
 /// Settings that PgBouncer applies only at startup. A reload keeps the
 /// running value and logs the rejected change.
-const NO_RELOAD_SETTINGS: &[&str] = &[
+pub(crate) const NO_RELOAD_SETTINGS: &[&str] = &[
     "disable_pqexec",
     "job_name",
     "listen_addr",
@@ -228,6 +257,54 @@ pub struct TxnConfig {
     pub users: HashMap<String, HashMap<String, String>>,
     pub config_path: PathBuf,
     pub passwords: HashMap<String, String>,
+    pub auth_hba: Vec<AuthHbaRule>,
+    pub server_tls: Arc<crate::txn_tls::ServerTlsConfig>,
+}
+
+/// One backend address from a database's comma-separated host list.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BackendHost {
+    pub host: String,
+    pub port: u16,
+}
+
+/// Host selection behavior for a configured backend host list.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LoadBalanceHosts {
+    Disable,
+    RoundRobin,
+}
+
+/// Backend eligibility checks selected by `target_session_attrs`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TargetSessionAttrs {
+    Any,
+    ReadWrite,
+    ReadOnly,
+    Primary,
+    Standby,
+}
+
+/// A loaded trust rule from `auth_hba_file`.
+#[derive(Clone, Debug)]
+pub struct AuthHbaRule {
+    connection: HbaConnection,
+    databases: Vec<String>,
+    users: Vec<String>,
+    address: Option<HbaAddress>,
+    trust: bool,
+}
+
+#[derive(Clone, Copy, Debug)]
+enum HbaConnection {
+    Local,
+    Host,
+}
+
+#[derive(Clone, Copy, Debug)]
+enum HbaAddress {
+    Any,
+    Network { address: IpAddr, prefix: u8 },
 }
 
 /// Backend settings for one client database and user.
@@ -239,6 +316,10 @@ pub struct Route {
     pub user: String,
     pub password: Option<String>,
     pub port: u16,
+    pub hosts: Vec<BackendHost>,
+    pub load_balance_hosts: LoadBalanceHosts,
+    pub target_session_attrs: TargetSessionAttrs,
+    pub server_tls: Arc<crate::txn_tls::ServerTlsConfig>,
     pub pool_size: usize,
     /// Minimum time between backend login attempts after a failure.
     pub server_login_retry: Duration,
@@ -246,7 +327,7 @@ pub struct Route {
 }
 
 impl Route {
-    /// The effective pool mode. Defaults to `session` as PgBouncer does.
+    /// The effective pool mode. This runtime defaults to transaction mode.
     pub fn pool_mode(&self) -> &str {
         self.options
             .get("pool_mode")
@@ -271,15 +352,19 @@ impl Route {
             && self.user == other.user
             && self.password == other.password
             && self.port == other.port
+            && self.hosts == other.hosts
+            && self.load_balance_hosts == other.load_balance_hosts
+            && self.target_session_attrs == other.target_session_attrs
+            && self.server_tls.fingerprint() == other.server_tls.fingerprint()
             && pool_options(&self.options) == pool_options(&other.options)
     }
 }
 
 impl TxnConfig {
-    /// Loads an INI file or an explicit transaction-mode TOML file.
+    /// Loads an INI file or a transaction-mode TOML file.
     ///
-    /// Relative `logfile`, `pidfile`, `auth_file`, and `unix_socket_dir`
-    /// values resolve against the directory that holds the input file.
+    /// Relative file paths resolve against the directory that holds the input
+    /// file. This includes auth files and outbound TLS certificates.
     pub fn load(path: &Path) -> io::Result<Self> {
         let config_path = std::path::absolute(path)?;
         let source = fs::read_to_string(&config_path).map_err(|error| {
@@ -289,7 +374,7 @@ impl TxnConfig {
             )
         })?;
         let mut config = match detect(&source) {
-            Format::Toml(_) => Self::from_transaction_toml(&source)?,
+            Format::Toml => Self::from_transaction_toml(&source)?,
             Format::Ini | Format::Unrecognized => Self::from_ini(&config_path)?,
         };
         config.config_path = config_path;
@@ -367,6 +452,47 @@ impl TxnConfig {
         }
     }
 
+    /// Maximum number of accepted client connections.
+    pub fn max_client_conn(&self) -> io::Result<usize> {
+        match self.options.get("max_client_conn") {
+            Some(value) => positive_pool_size(value, "max_client_conn"),
+            None => Ok(DEFAULT_MAX_CLIENT_CONN),
+        }
+    }
+
+    /// Maximum time allowed for a client to finish startup and authentication.
+    pub fn client_login_timeout(&self) -> io::Result<Duration> {
+        duration_option(
+            &self.options,
+            "client_login_timeout",
+            DEFAULT_CLIENT_LOGIN_TIMEOUT,
+        )
+    }
+
+    /// Whether the TCP listener can share its address with another process.
+    pub fn so_reuseport(&self) -> bool {
+        self.options
+            .get("so_reuseport")
+            .and_then(|value| parse_bool(value).ok())
+            .unwrap_or(false)
+    }
+
+    /// Returns whether the loaded HBA file permits trust authentication for a
+    /// database and user over the supplied client address.
+    ///
+    /// `None` represents a Unix socket and only matches `local` rules.
+    pub fn local_trust_allowed(
+        &self,
+        database: &str,
+        user: &str,
+        remote_ip: Option<IpAddr>,
+    ) -> bool {
+        self.auth_hba
+            .iter()
+            .find(|rule| rule.matches(database, user, remote_ip))
+            .is_some_and(|rule| rule.trust)
+    }
+
     pub fn logfile(&self) -> Option<PathBuf> {
         self.options
             .get("logfile")
@@ -397,16 +523,11 @@ impl TxnConfig {
         let user_settings = self.users.get(backend_user);
 
         let host = db.get("host").map_or(DEFAULT_BACKEND_HOST, String::as_str);
-        if host.contains(',') {
-            return Err(io::Error::new(
-                io::ErrorKind::Unsupported,
-                format!("database {database} lists several hosts; only one is supported"),
-            ));
-        }
         let port = match db.get("port") {
             Some(value) => parse_port(value, "port")?,
             None => DEFAULT_BACKEND_PORT,
         };
+        let hosts = parse_backend_hosts(host, port)?;
         let pool_size = match user_settings
             .and_then(|settings| settings.get("pool_size"))
             .or_else(|| db.get("pool_size"))
@@ -430,6 +551,8 @@ impl TxnConfig {
         }
         options.insert("pool_size".to_owned(), pool_size.to_string());
         let server_login_retry = parse_server_login_retry(&options)?;
+        let load_balance_hosts = parse_load_balance_hosts(&options)?;
+        let target_session_attrs = parse_target_session_attrs(&options)?;
 
         Ok(Route {
             name: database.to_owned(),
@@ -438,6 +561,10 @@ impl TxnConfig {
             user: backend_user.to_owned(),
             password,
             port,
+            hosts,
+            load_balance_hosts,
+            target_session_attrs,
+            server_tls: self.server_tls.clone(),
             pool_size,
             server_login_retry,
             options,
@@ -459,13 +586,36 @@ impl TxnConfig {
         let directory = base_directory(path);
         let mut options = parsed.options;
         for key in PATH_SETTINGS {
-            if let Some(value) = options.get_mut(*key).filter(|value| !value.is_empty()) {
+            if let Some(value) = options
+                .get_mut(*key)
+                .filter(|value| !value.is_empty() && value.as_str() != "<empty>")
+            {
                 *value = resolve(&directory, value)?;
             }
         }
+        for settings in parsed.databases.values_mut() {
+            for key in PATH_SETTINGS {
+                if let Some(value) = settings
+                    .get_mut(*key)
+                    .filter(|value| !value.is_empty() && value.as_str() != "<empty>")
+                {
+                    *value = resolve(&directory, value)?;
+                }
+            }
+        }
+        set_transaction_defaults(&mut options);
+        normalize_tls_options(&mut options)?;
+        let server_tls = crate::txn_tls::ServerTlsConfig::load(&options)?;
         let passwords = match options.get("auth_file").filter(|value| !value.is_empty()) {
             Some(file) => parse_auth_file(Path::new(file))?,
             None => HashMap::new(),
+        };
+        let auth_hba = match options
+            .get("auth_hba_file")
+            .filter(|value| !value.is_empty())
+        {
+            Some(file) => parse_auth_hba_file(Path::new(file))?,
+            None => Vec::new(),
         };
 
         Ok(Self {
@@ -474,13 +624,15 @@ impl TxnConfig {
             users: parsed.users,
             config_path: PathBuf::new(),
             passwords,
+            auth_hba,
+            server_tls,
         })
     }
 
     fn from_transaction_toml(source: &str) -> io::Result<Self> {
         let config: TransactionToml =
             toml::from_str(source).map_err(|error| invalid(error.to_string()))?;
-        if config.pool_mode != "transaction" {
+        if config.pool_mode.as_deref().unwrap_or(DEFAULT_POOL_MODE) != "transaction" {
             return Err(invalid("pool_mode must be \"transaction\""));
         }
         if !config.listen.ip().is_loopback() || !config.backend.ip().is_loopback() {
@@ -506,13 +658,16 @@ impl TxnConfig {
             ));
         }
 
-        let options = settings([
+        let mut options = settings([
             ("listen_addr", config.listen.ip().to_string()),
             ("listen_port", config.listen.port().to_string()),
             ("pool_mode", "transaction".to_owned()),
             ("auth_type", "trust".to_owned()),
             ("unix_socket_dir", String::new()),
         ]);
+        set_transaction_defaults(&mut options);
+        normalize_tls_options(&mut options)?;
+        let server_tls = crate::txn_tls::ServerTlsConfig::load(&options)?;
         let backend = settings([
             ("host", config.backend.ip().to_string()),
             ("port", config.backend.port().to_string()),
@@ -528,6 +683,8 @@ impl TxnConfig {
             // Login membership only: the TOML form admits the configured user
             // and no other name. The empty password means "no backend password".
             passwords: HashMap::from([(config.user, String::new())]),
+            auth_hba: Vec::new(),
+            server_tls,
         })
     }
 
@@ -535,7 +692,30 @@ impl TxnConfig {
         let listen = self.listen_socket()?;
         self.unix_socket_mode()?;
         self.default_pool_size()?;
+        self.max_client_conn()?;
+        self.client_login_timeout()?;
         parse_server_login_retry(&self.options)?;
+        parse_load_balance_hosts(&self.options)?;
+        parse_target_session_attrs(&self.options)?;
+        for (name, default) in [
+            ("query_wait_timeout", Duration::from_secs(120)),
+            ("client_idle_timeout", Duration::ZERO),
+            ("idle_transaction_timeout", Duration::ZERO),
+            ("query_timeout", Duration::ZERO),
+            ("transaction_timeout", Duration::ZERO),
+            ("server_check_delay", Duration::from_secs(30)),
+            ("server_idle_timeout", Duration::from_secs(600)),
+            ("server_lifetime", Duration::from_secs(3600)),
+            ("server_connect_timeout", DEFAULT_SERVER_CONNECT_TIMEOUT),
+        ] {
+            duration_option(&self.options, name, default)?;
+        }
+        if let Some(value) = self.options.get("server_reset_query_always") {
+            parse_bool(value).map_err(invalid)?;
+        }
+        if let Some(value) = self.options.get("so_reuseport") {
+            parse_bool(value).map_err(invalid)?;
+        }
         if listen.is_none() && self.unix_socket_dir().is_none() {
             return Err(invalid(
                 "at least one of listen_addr and unix_socket_dir must be enabled",
@@ -549,19 +729,265 @@ impl TxnConfig {
             ("server_tls_sslmode", "prefer"),
         ] {
             if let Some(value) = self.options.get(name) {
-                validate_tls_sslmode(name, value).map_err(invalid)?;
+                if name == "client_tls_sslmode" {
+                    validate_client_tls_sslmode(name, value).map_err(invalid)?;
+                } else {
+                    validate_tls_sslmode(name, value).map_err(invalid)?;
+                }
             } else {
                 validate_tls_sslmode(name, default).map_err(invalid)?;
             }
         }
+        validate_client_tls_settings(&self.options)?;
         for (name, settings) in &self.databases {
             check_settings(&format!("database {name}"), settings)?;
         }
         for (name, settings) in &self.users {
             check_settings(&format!("user {name}"), settings)?;
         }
+        if self.options.get("auth_type").map(String::as_str) == Some("hba")
+            && self.auth_hba.is_empty()
+        {
+            return Err(invalid("auth_type=hba requires a non-empty auth_hba_file"));
+        }
+        if self.options.get("auth_type").map(String::as_str) == Some("hba")
+            && self.passwords.is_empty()
+        {
+            return Err(invalid("auth_type=hba requires users in auth_file"));
+        }
         Ok(())
     }
+}
+
+impl AuthHbaRule {
+    fn matches(&self, database: &str, user: &str, remote_ip: Option<IpAddr>) -> bool {
+        let database_matches = self
+            .databases
+            .iter()
+            .any(|item| item == "all" || item == database);
+        let user_matches = self.users.iter().any(|item| item == "all" || item == user);
+        let connection_matches = match (self.connection, remote_ip) {
+            (HbaConnection::Local, None) => true,
+            (HbaConnection::Host, Some(ip)) => {
+                self.address.is_some_and(|address| address.matches(ip))
+            }
+            _ => false,
+        };
+        database_matches && user_matches && connection_matches
+    }
+}
+
+impl HbaAddress {
+    fn matches(self, ip: IpAddr) -> bool {
+        match self {
+            Self::Any => true,
+            Self::Network { address, prefix } => match (address, ip) {
+                (IpAddr::V4(network), IpAddr::V4(ip)) => {
+                    let mask = if prefix == 0 {
+                        0
+                    } else {
+                        u32::MAX << (32 - prefix)
+                    };
+                    u32::from(network) & mask == u32::from(ip) & mask
+                }
+                (IpAddr::V6(network), IpAddr::V6(ip)) => {
+                    let mask = if prefix == 0 {
+                        0
+                    } else {
+                        u128::MAX << (128 - prefix)
+                    };
+                    u128::from(network) & mask == u128::from(ip) & mask
+                }
+                _ => false,
+            },
+        }
+    }
+}
+
+fn parse_backend_hosts(hosts: &str, port: u16) -> io::Result<Vec<BackendHost>> {
+    let hosts: Vec<_> = hosts.split(',').map(str::trim).map(str::to_owned).collect();
+    if hosts.is_empty() || hosts.iter().any(String::is_empty) {
+        return Err(invalid("database host list must not contain an empty host"));
+    }
+    Ok(hosts
+        .into_iter()
+        .map(|host| BackendHost { host, port })
+        .collect())
+}
+
+fn parse_load_balance_hosts(options: &HashMap<String, String>) -> io::Result<LoadBalanceHosts> {
+    let value = options
+        .get("load_balance_hosts")
+        .map_or("round-robin", String::as_str);
+    match validate_load_balance_hosts(value)
+        .map_err(invalid)?
+        .as_str()
+    {
+        "disable" => Ok(LoadBalanceHosts::Disable),
+        "round-robin" => Ok(LoadBalanceHosts::RoundRobin),
+        _ => unreachable!("load balance validator returns a supported value"),
+    }
+}
+
+fn parse_target_session_attrs(options: &HashMap<String, String>) -> io::Result<TargetSessionAttrs> {
+    let value = options
+        .get("target_session_attrs")
+        .map_or("any", String::as_str);
+    match validate_target_session_attrs(value)
+        .map_err(invalid)?
+        .as_str()
+    {
+        "any" => Ok(TargetSessionAttrs::Any),
+        "read-write" => Ok(TargetSessionAttrs::ReadWrite),
+        "read-only" => Ok(TargetSessionAttrs::ReadOnly),
+        "primary" => Ok(TargetSessionAttrs::Primary),
+        "standby" => Ok(TargetSessionAttrs::Standby),
+        _ => unreachable!("target session validator returns a supported value"),
+    }
+}
+
+fn parse_auth_hba_file(path: &Path) -> io::Result<Vec<AuthHbaRule>> {
+    let source = fs::read_to_string(path).map_err(|error| {
+        io::Error::new(
+            error.kind(),
+            format!("could not read auth_hba_file {}: {error}", path.display()),
+        )
+    })?;
+
+    let mut rules = Vec::new();
+    for (index, line) in source.lines().enumerate() {
+        let location = format!("{}:{}", path.display(), index + 1);
+        let fields = parse_hba_fields(line).map_err(|message| config_error(&location, message))?;
+        if fields.is_empty() {
+            continue;
+        }
+
+        let (connection, databases, users, address, method) = match fields.as_slice() {
+            [kind, databases, users, method] if kind == "local" => {
+                (HbaConnection::Local, databases, users, None, method)
+            }
+            [kind, databases, users, address, method]
+                if matches!(kind.as_str(), "host" | "hostnossl") =>
+            {
+                (HbaConnection::Host, databases, users, Some(address), method)
+            }
+            [kind, ..] if kind == "hostssl" => {
+                return Err(config_error(
+                    &location,
+                    "hostssl rules require client-facing TLS, which is not supported",
+                ));
+            }
+            _ => {
+                return Err(config_error(
+                    &location,
+                    "invalid auth_hba_file rule; expected local or host trust rule",
+                ));
+            }
+        };
+
+        let databases = parse_hba_selector(databases, &location, "database")?;
+        let users = parse_hba_selector(users, &location, "user")?;
+        let address = address
+            .map(|address| parse_hba_address(address))
+            .transpose()
+            .map_err(|message| config_error(&location, message))?;
+        let trust = match method.as_str() {
+            "trust" => true,
+            "reject" => false,
+            _ => {
+                return Err(config_error(
+                    &location,
+                    "only trust and reject methods are supported in auth_hba_file",
+                ));
+            }
+        };
+
+        rules.push(AuthHbaRule {
+            connection,
+            databases,
+            users,
+            address,
+            trust,
+        });
+    }
+    Ok(rules)
+}
+
+fn parse_hba_fields(line: &str) -> Result<Vec<String>, String> {
+    let mut fields = Vec::new();
+    let mut field = String::new();
+    let mut quoted = false;
+    let mut chars = line.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if quoted {
+            match ch {
+                '"' if chars.peek() == Some(&'"') => {
+                    field.push('"');
+                    chars.next();
+                }
+                '"' => quoted = false,
+                _ => field.push(ch),
+            }
+        } else {
+            match ch {
+                '#' => break,
+                '"' if field.is_empty() => quoted = true,
+                c if c.is_whitespace() => {
+                    if !field.is_empty() {
+                        fields.push(std::mem::take(&mut field));
+                    }
+                }
+                _ => field.push(ch),
+            }
+        }
+    }
+    if quoted {
+        return Err("unterminated quoted field in auth_hba_file".to_owned());
+    }
+    if !field.is_empty() {
+        fields.push(field);
+    }
+    Ok(fields)
+}
+
+fn parse_hba_selector(value: &str, location: &str, kind: &str) -> io::Result<Vec<String>> {
+    let values: Vec<_> = value.split(',').map(str::to_owned).collect();
+    if values.is_empty() || values.iter().any(String::is_empty) {
+        return Err(config_error(
+            location,
+            format!("auth_hba_file {kind} selector must not be empty"),
+        ));
+    }
+    Ok(values)
+}
+
+fn parse_hba_address(value: &str) -> Result<HbaAddress, String> {
+    if value == "all" {
+        return Ok(HbaAddress::Any);
+    }
+    let (address, prefix) = match value.split_once('/') {
+        Some((address, prefix)) => {
+            let address: IpAddr = address
+                .parse()
+                .map_err(|_| format!("invalid auth_hba_file address: {value}"))?;
+            let prefix: u8 = prefix
+                .parse()
+                .map_err(|_| format!("invalid auth_hba_file network prefix: {value}"))?;
+            (address, prefix)
+        }
+        None => {
+            let address: IpAddr = value
+                .parse()
+                .map_err(|_| format!("invalid auth_hba_file address: {value}"))?;
+            let prefix = if address.is_ipv4() { 32 } else { 128 };
+            (address, prefix)
+        }
+    };
+    let max_prefix = if address.is_ipv4() { 32 } else { 128 };
+    if prefix > max_prefix {
+        return Err(format!("invalid auth_hba_file network prefix: {value}"));
+    }
+    Ok(HbaAddress::Network { address, prefix })
 }
 
 impl fmt::Debug for TxnConfig {
@@ -572,6 +998,8 @@ impl fmt::Debug for TxnConfig {
             .field("users", &redact_sections(&self.users))
             .field("config_path", &self.config_path)
             .field("passwords", &self.passwords.keys().collect::<BTreeSet<_>>())
+            .field("auth_hba", &self.auth_hba)
+            .field("server_tls", &self.server_tls)
             .finish()
     }
 }
@@ -585,6 +1013,10 @@ impl fmt::Debug for Route {
             .field("user", &self.user)
             .field("password", &self.password.as_ref().map(|_| REDACTED))
             .field("port", &self.port)
+            .field("hosts", &self.hosts)
+            .field("load_balance_hosts", &self.load_balance_hosts)
+            .field("target_session_attrs", &self.target_session_attrs)
+            .field("server_tls", &self.server_tls)
             .field("pool_size", &self.pool_size)
             .field("server_login_retry", &self.server_login_retry)
             .field("options", &self.options)
@@ -622,23 +1054,24 @@ struct TransactionToml {
     database: String,
     user: String,
     pool_size: usize,
-    pool_mode: String,
+    #[serde(default)]
+    pool_mode: Option<String>,
 }
 
 enum Format {
     /// A TOML document whose values are all top-level settings.
-    Toml(toml::Table),
+    Toml,
     /// An INI document. Its sections make it a table-valued TOML document,
     /// or the first line starts a section and TOML parsing fails.
     Ini,
-    /// Neither format. The session launcher reports the TOML error.
+    /// Neither format. The loader reports the TOML parse error.
     Unrecognized,
 }
 
 fn detect(source: &str) -> Format {
     match toml::from_str::<toml::Table>(source) {
         Ok(table) if table.values().any(|value| value.is_table()) => Format::Ini,
-        Ok(table) => Format::Toml(table),
+        Ok(_) => Format::Toml,
         Err(_) if starts_with_ini_directive(source) => Format::Ini,
         Err(_) => Format::Unrecognized,
     }
@@ -650,19 +1083,6 @@ fn starts_with_ini_directive(source: &str) -> bool {
         .map(str::trim_start)
         .find(|line| !line.is_empty() && !line.starts_with(['#', ';']))
         .is_some_and(|line| line.starts_with(['[', '%']))
-}
-
-/// Reports whether a configuration file must be served by the transaction
-/// runtime. Session-mode TOML without `pool_mode = "transaction"` returns
-/// false and keeps the existing launch path.
-pub fn is_transaction_config(source: &str) -> bool {
-    match detect(source) {
-        Format::Toml(table) => {
-            table.get("pool_mode").and_then(toml::Value::as_str) == Some("transaction")
-        }
-        Format::Ini => true,
-        Format::Unrecognized => false,
-    }
 }
 
 #[derive(Default)]
@@ -963,16 +1383,43 @@ fn check_pool_mode(mode: &str) -> io::Result<()> {
     }
 }
 
-/// Validates TLS modes supported by this plaintext-only runtime.
-/// `require`, `verify-ca`, and `verify-full` would need encryption, so they
-/// must never allow a plaintext connection.
+/// Validates outbound TLS modes supported by the transaction runtime.
 pub fn validate_tls_sslmode(name: &str, value: &str) -> Result<String, String> {
-    match value {
-        "disable" | "allow" | "prefer" => Ok(value.to_owned()),
-        "require" | "verify-ca" | "verify-full" => Err(format!(
-            "{name}={value} requires TLS, which transaction pooling does not support"
-        )),
+    let normalized = value.to_ascii_lowercase();
+    match normalized.as_str() {
+        "disable" | "allow" | "prefer" | "require" | "verify-ca" | "verify-full" => Ok(normalized),
         _ => Err(format!("invalid {name}: {value}")),
+    }
+}
+
+/// Validates and normalizes the backend host selection setting.
+pub fn validate_load_balance_hosts(value: &str) -> Result<String, String> {
+    match value.to_ascii_lowercase().as_str() {
+        "disable" => Ok("disable".to_owned()),
+        "round-robin" => Ok("round-robin".to_owned()),
+        _ => Err(format!("invalid load_balance_hosts: {value}")),
+    }
+}
+
+/// Validates and normalizes the backend target eligibility setting.
+pub fn validate_target_session_attrs(value: &str) -> Result<String, String> {
+    match value.to_ascii_lowercase().as_str() {
+        "any" => Ok("any".to_owned()),
+        "read-write" => Ok("read-write".to_owned()),
+        "read-only" => Ok("read-only".to_owned()),
+        "primary" => Ok("primary".to_owned()),
+        "standby" => Ok("standby".to_owned()),
+        _ => Err(format!("invalid target_session_attrs: {value}")),
+    }
+}
+
+fn validate_client_tls_sslmode(name: &str, value: &str) -> Result<(), String> {
+    if value.eq_ignore_ascii_case("disable") {
+        Ok(())
+    } else {
+        Err(format!(
+            "{name}={value} requires client-facing TLS, which is not supported"
+        ))
     }
 }
 
@@ -983,8 +1430,47 @@ fn check_settings(scope: &str, settings: &HashMap<String, String>) -> io::Result
     if let Some(port) = settings.get("port") {
         parse_port(port, "port").map_err(|error| invalid(format!("{scope}: {error}")))?;
     }
+    if let Some(host) = settings.get("host") {
+        let port = settings
+            .get("port")
+            .map(|value| parse_port(value, "port"))
+            .transpose()?
+            .unwrap_or(DEFAULT_BACKEND_PORT);
+        parse_backend_hosts(host, port).map_err(|error| invalid(format!("{scope}: {error}")))?;
+    }
     if let Some(size) = settings.get("pool_size") {
         positive_pool_size(size, "pool_size")
+            .map_err(|error| invalid(format!("{scope}: {error}")))?;
+    }
+    for name in [
+        "client_idle_timeout",
+        "idle_transaction_timeout",
+        "query_timeout",
+        "query_wait_timeout",
+        "server_lifetime",
+        "transaction_timeout",
+    ] {
+        if settings.contains_key(name) {
+            duration_option(settings, name, Duration::ZERO)
+                .map_err(|error| invalid(format!("{scope}: {error}")))?;
+        }
+    }
+    if let Some(mode) = settings.get("load_balance_hosts") {
+        parse_load_balance_hosts(&HashMap::from([(
+            "load_balance_hosts".to_owned(),
+            mode.clone(),
+        )]))
+        .map_err(|error| invalid(format!("{scope}: {error}")))?;
+    }
+    if let Some(attrs) = settings.get("target_session_attrs") {
+        parse_target_session_attrs(&HashMap::from([(
+            "target_session_attrs".to_owned(),
+            attrs.clone(),
+        )]))
+        .map_err(|error| invalid(format!("{scope}: {error}")))?;
+    }
+    if let Some(mode) = settings.get("server_tls_sslmode") {
+        validate_tls_sslmode("server_tls_sslmode", mode)
             .map_err(|error| invalid(format!("{scope}: {error}")))?;
     }
     Ok(())
@@ -1032,6 +1518,95 @@ fn parse_server_login_retry(options: &HashMap<String, String>) -> io::Result<Dur
             "server_login_retry is outside the supported range: {value}"
         ))
     })
+}
+
+fn duration_option(
+    options: &HashMap<String, String>,
+    name: &str,
+    default: Duration,
+) -> io::Result<Duration> {
+    let Some(value) = options.get(name) else {
+        return Ok(default);
+    };
+    let seconds = value.parse::<f64>().map_err(|_| {
+        invalid(format!(
+            "{name} must be a non-negative number of seconds: {value}"
+        ))
+    })?;
+    if !seconds.is_finite() || seconds < 0.0 {
+        return Err(invalid(format!(
+            "{name} must be a non-negative number of seconds: {value}"
+        )));
+    }
+    Duration::try_from_secs_f64(seconds)
+        .map_err(|_| invalid(format!("{name} is outside the supported range: {value}")))
+}
+
+pub(crate) fn set_transaction_defaults(options: &mut HashMap<String, String>) {
+    for (name, value) in [
+        ("pool_mode", "transaction"),
+        ("max_client_conn", "100"),
+        ("client_login_timeout", "60"),
+        ("query_wait_timeout", "120"),
+        ("load_balance_hosts", "round-robin"),
+        ("target_session_attrs", "any"),
+        ("server_reset_query", "DISCARD ALL"),
+        ("server_reset_query_always", "0"),
+        ("server_check_delay", "30"),
+        ("server_check_query", "<empty>"),
+        ("server_idle_timeout", "600"),
+        ("server_lifetime", "3600"),
+        ("server_connect_timeout", "15"),
+        ("server_login_retry", "15"),
+        ("server_tls_sslmode", "prefer"),
+    ] {
+        options
+            .entry(name.to_owned())
+            .or_insert_with(|| value.to_owned());
+    }
+}
+
+fn normalize_tls_options(options: &mut HashMap<String, String>) -> io::Result<()> {
+    if let Some(value) = options.get_mut("server_tls_sslmode") {
+        *value = validate_tls_sslmode("server_tls_sslmode", value).map_err(invalid)?;
+    }
+    if let Some(value) = options.get_mut("client_tls_sslmode") {
+        validate_client_tls_sslmode("client_tls_sslmode", value).map_err(invalid)?;
+        *value = "disable".to_owned();
+    }
+    Ok(())
+}
+
+fn validate_client_tls_settings(options: &HashMap<String, String>) -> io::Result<()> {
+    for name in UNSUPPORTED_CLIENT_TLS_SETTINGS {
+        if options
+            .get(*name)
+            .is_some_and(|value| !value.is_empty() && value != "<empty>")
+        {
+            return Err(invalid(format!(
+                "{name} requires client-facing TLS, which is not supported"
+            )));
+        }
+    }
+    if let Some(protocols) = options
+        .get("client_tls_protocols")
+        .filter(|value| !value.is_empty() && value.as_str() != "<empty>")
+        // The upstream SSL fixture sets this while client TLS remains disabled.
+        && !protocols.eq_ignore_ascii_case("all")
+    {
+        return Err(invalid(
+            "client_tls_protocols requires client-facing TLS, which is not supported",
+        ));
+    }
+    Ok(())
+}
+
+fn parse_bool(value: &str) -> Result<bool, String> {
+    match value.to_ascii_lowercase().as_str() {
+        "1" | "yes" | "true" | "on" => Ok(true),
+        "0" | "no" | "false" | "off" => Ok(false),
+        _ => Err(format!("invalid boolean value: {value}")),
+    }
 }
 
 fn settings<const N: usize>(pairs: [(&str, String); N]) -> HashMap<String, String> {
@@ -1397,6 +1972,10 @@ mod tests {
             "[pgbouncer]\nlisten_addr = 0.0.0.0\n",
             "[pgbouncer]\npool_mode = fast\n",
             "[pgbouncer]\nserver_login_retry = NaN\n",
+            "[pgbouncer]\nclient_idle_timeout = NaN\n",
+            "[pgbouncer]\nidle_transaction_timeout = NaN\n",
+            "[pgbouncer]\nquery_timeout = NaN\n",
+            "[pgbouncer]\ntransaction_timeout = NaN\n",
             "[databases]\np = host=127.0.0.1 nope=1\n",
             "[databases]\npgbouncer = host=127.0.0.1\n",
             "[databases]\n* = host=127.0.0.1\n",
@@ -1409,25 +1988,69 @@ mod tests {
             assert!(TxnConfig::load(&path).is_err(), "case {index} was accepted");
         }
 
-        // A multi-host database loads, and only fails when a client routes to it.
+        // A multi-host database keeps each configured host in its route.
         let path = dir.write("hosts.ini", "[databases]\np = host=a,b\n");
         let config = TxnConfig::load(&path).unwrap();
-        assert_eq!(
-            config.route("p", "u").unwrap_err().kind(),
-            io::ErrorKind::Unsupported
-        );
+        let route = config.route("p", "u").unwrap();
+        assert_eq!(route.hosts.len(), 2);
+        assert_eq!(route.hosts[0].host, "a");
+        assert_eq!(route.hosts[1].host, "b");
     }
 
     #[test]
-    fn tls_modes_that_require_encryption_are_rejected() {
+    fn outbound_tls_modes_are_accepted_but_client_tls_is_rejected() {
         let dir = TestDir::new("tls-modes");
+        for (index, mode) in [
+            "disable",
+            "allow",
+            "prefer",
+            "require",
+            "verify-ca",
+            "verify-full",
+        ]
+        .iter()
+        .enumerate()
+        {
+            let path = dir.write(
+                &format!("server-tls{index}.ini"),
+                &format!("[pgbouncer]\nserver_tls_sslmode = {mode}\n"),
+            );
+            assert!(
+                TxnConfig::load(&path).is_ok(),
+                "server mode {mode} was rejected"
+            );
+        }
+
+        let path = dir.write(
+            "server-tls-case.ini",
+            "[pgbouncer]\nserver_tls_sslmode = VERIFY-FULL\n",
+        );
+        let config = TxnConfig::load(&path).unwrap();
+        assert_eq!(
+            config.options.get("server_tls_sslmode").map(String::as_str),
+            Some("verify-full")
+        );
+        assert_eq!(
+            config.server_tls.mode(),
+            crate::txn_tls::SslMode::VerifyFull
+        );
+
+        let compatible_path = dir.write(
+            "upstream-client-tls-protocols.ini",
+            "[pgbouncer]\nclient_tls_protocols = all\n",
+        );
+        assert!(TxnConfig::load(&compatible_path).is_ok());
+
         let cases = [
-            "[pgbouncer]\nserver_tls_sslmode = require\n",
-            "[pgbouncer]\nserver_tls_sslmode = verify-ca\n",
-            "[pgbouncer]\nserver_tls_sslmode = verify-full\n",
+            "[pgbouncer]\nclient_tls_sslmode = allow\n",
+            "[pgbouncer]\nclient_tls_sslmode = prefer\n",
             "[pgbouncer]\nclient_tls_sslmode = require\n",
             "[pgbouncer]\nclient_tls_sslmode = verify-ca\n",
             "[pgbouncer]\nclient_tls_sslmode = verify-full\n",
+            "[pgbouncer]\nclient_tls_cert_file = client.crt\n",
+            "[pgbouncer]\nclient_tls_key_file = client.key\n",
+            "[pgbouncer]\nclient_tls_ca_file = ca.crt\n",
+            "[pgbouncer]\nclient_tls_protocols = secure\n",
         ];
 
         for (index, source) in cases.iter().enumerate() {
@@ -1473,7 +2096,6 @@ mod tests {
                       pool_mode = \"transaction\"\n";
         let path = dir.write("txn.toml", source);
 
-        assert!(is_transaction_config(source));
         let config = TxnConfig::load(&path).unwrap();
 
         assert_eq!(
@@ -1491,12 +2113,278 @@ mod tests {
     }
 
     #[test]
-    fn session_toml_keeps_the_existing_launch_path() {
+    fn legacy_five_key_toml_defaults_to_transaction_mode() {
         let session = "listen = \"127.0.0.1:6432\"\nbackend = \"127.0.0.1:5432\"\n\
                        database = \"app\"\nuser = \"app_user\"\npool_size = 5\n";
-        assert!(!is_transaction_config(session));
-        assert!(!is_transaction_config("listen = \"unterminated\n"));
-        assert!(is_transaction_config("[pgbouncer]\nlisten_port = 6432\n"));
+        let dir = TestDir::new("legacy-toml");
+        let path = dir.write("txn.toml", session);
+        let config = TxnConfig::load(&path).unwrap();
+        assert_eq!(
+            config.route("app", "app_user").unwrap().pool_mode(),
+            "transaction"
+        );
+    }
+
+    #[test]
+    fn explicit_non_transaction_toml_is_rejected() {
+        let session = "listen = \"127.0.0.1:6432\"\nbackend = \"127.0.0.1:5432\"\n\
+                       database = \"app\"\nuser = \"app_user\"\npool_size = 5\n\
+                       pool_mode = \"session\"\n";
+        let dir = TestDir::new("session-toml");
+        let path = dir.write("session.toml", session);
+        assert!(TxnConfig::load(&path).is_err());
+    }
+
+    #[test]
+    fn route_loads_named_host_lists_and_target_defaults() {
+        let dir = TestDir::new("route-hosts");
+        let path = dir.write(
+            "hosts.ini",
+            "[pgbouncer]\npool_mode = transaction\n\
+             [databases]\napp = host=primary,standby port=5433\n",
+        );
+        let route = TxnConfig::load(&path)
+            .unwrap()
+            .route("app", "alice")
+            .unwrap();
+
+        assert_eq!(route.host, "primary,standby");
+        assert_eq!(
+            route.hosts,
+            vec![
+                BackendHost {
+                    host: "primary".to_owned(),
+                    port: 5433
+                },
+                BackendHost {
+                    host: "standby".to_owned(),
+                    port: 5433
+                },
+            ]
+        );
+        assert_eq!(route.load_balance_hosts, LoadBalanceHosts::RoundRobin);
+        assert_eq!(route.target_session_attrs, TargetSessionAttrs::Any);
+    }
+
+    #[test]
+    fn explicit_database_pool_mode_remains_effective_when_global_mode_is_omitted() {
+        let dir = TestDir::new("route-mode-override");
+        let source = "[databases]\napp = host=127.0.0.1 pool_mode=session\n";
+        let path = dir.write("override.ini", source);
+
+        let route = TxnConfig::load(&path)
+            .unwrap()
+            .route("app", "alice")
+            .unwrap();
+        assert_eq!(route.pool_mode(), "session");
+    }
+
+    #[test]
+    fn database_targeting_overrides_global_targeting() {
+        let dir = TestDir::new("route-targeting");
+        let path = dir.write(
+            "target.ini",
+            "[pgbouncer]\npool_mode = transaction\ntarget_session_attrs = primary\n\
+             load_balance_hosts = disable\n\
+             [databases]\nprimary = host=one,two target_session_attrs=read-write\n\
+             replica = host=three target_session_attrs=standby load_balance_hosts=round-robin\n",
+        );
+        let config = TxnConfig::load(&path).unwrap();
+
+        let primary = config.route("primary", "alice").unwrap();
+        assert_eq!(primary.target_session_attrs, TargetSessionAttrs::ReadWrite);
+        assert_eq!(primary.load_balance_hosts, LoadBalanceHosts::Disable);
+
+        let replica = config.route("replica", "alice").unwrap();
+        assert_eq!(replica.target_session_attrs, TargetSessionAttrs::Standby);
+        assert_eq!(replica.load_balance_hosts, LoadBalanceHosts::RoundRobin);
+    }
+
+    #[test]
+    fn hba_trust_rules_match_local_users_and_remote_addresses_in_order() {
+        let dir = TestDir::new("hba");
+        dir.write("userlist.txt", USERLIST);
+        dir.write(
+            "auth_hba.conf",
+            "# local clients can use the scoped trust role\n\
+             local app puser1 trust\n\
+             host app puser2 127.0.0.1/32 trust\n\
+             host app puser1 127.0.0.1/32 reject\n\
+             host all all 0.0.0.0/0 trust\n",
+        );
+        let path = dir.write(
+            "config.ini",
+            "[pgbouncer]\nauth_type = hba\nauth_file = userlist.txt\n\
+             auth_hba_file = auth_hba.conf\n[databases]\napp = host=127.0.0.1\n",
+        );
+        let config = TxnConfig::load(&path).unwrap();
+
+        assert!(config.local_trust_allowed("app", "puser1", None));
+        assert!(!config.local_trust_allowed("app", "puser2", None));
+        assert!(config.local_trust_allowed("app", "puser2", Some("127.0.0.1".parse().unwrap()),));
+        assert!(!config.local_trust_allowed("app", "puser1", Some("127.0.0.1".parse().unwrap()),));
+    }
+
+    #[test]
+    fn reload_refreshes_auth_file_and_hba_rules_together() {
+        let dir = TestDir::new("hba-reload");
+        dir.write("userlist.txt", "\"alice\" \"old\"\n");
+        dir.write("auth_hba.conf", "local app alice trust\n");
+        let path = dir.write(
+            "config.ini",
+            "[pgbouncer]\nauth_type = hba\nauth_file = userlist.txt\n\
+             auth_hba_file = auth_hba.conf\n[databases]\napp = host=127.0.0.1\n",
+        );
+        let config = TxnConfig::load(&path).unwrap();
+        assert!(config.local_trust_allowed("app", "alice", None));
+        assert_eq!(
+            config.passwords.get("alice").map(String::as_str),
+            Some("old")
+        );
+
+        dir.write("userlist.txt", "\"bob\" \"new\"\n");
+        dir.write("auth_hba.conf", "local app bob trust\n");
+        let reloaded = config.reload().unwrap();
+
+        assert!(!reloaded.local_trust_allowed("app", "alice", None));
+        assert!(reloaded.local_trust_allowed("app", "bob", None));
+        assert_eq!(
+            reloaded.passwords.get("bob").map(String::as_str),
+            Some("new")
+        );
+    }
+
+    #[test]
+    fn reload_rebuilds_and_validates_the_tls_snapshot_before_replacement() {
+        let dir = TestDir::new("tls-reload");
+        let config_path = dir.write(
+            "config.ini",
+            "[pgbouncer]\nserver_tls_sslmode = prefer\n\
+             [databases]\napp = host=127.0.0.1\n",
+        );
+        let config = TxnConfig::load(&config_path).unwrap();
+        let original = config.route("app", "alice").unwrap();
+
+        dir.write(
+            "config.ini",
+            "[pgbouncer]\nserver_tls_sslmode = disable\n\
+             [databases]\napp = host=127.0.0.1\n",
+        );
+        let reloaded = config.reload().unwrap();
+        let updated = reloaded.route("app", "alice").unwrap();
+        assert_ne!(
+            original.server_tls.fingerprint(),
+            updated.server_tls.fingerprint()
+        );
+        assert!(!original.same_pool_configuration(&updated));
+
+        dir.write("bad-ca.pem", "not a PEM certificate\n");
+        dir.write(
+            "config.ini",
+            "[pgbouncer]\nserver_tls_ca_file = bad-ca.pem\n\
+             [databases]\napp = host=127.0.0.1\n",
+        );
+        assert!(config.reload().is_err());
+        assert_eq!(
+            config
+                .route("app", "alice")
+                .unwrap()
+                .server_tls
+                .fingerprint(),
+            original.server_tls.fingerprint()
+        );
+    }
+
+    #[test]
+    fn transaction_runtime_defaults_include_limits_and_timeouts() {
+        let dir = TestDir::new("runtime-defaults");
+        let path = dir.write("config.ini", "[databases]\napp = host=127.0.0.1\n");
+        let config = TxnConfig::load(&path).unwrap();
+        let route = config.route("app", "alice").unwrap();
+
+        assert_eq!(config.max_client_conn().unwrap(), 100);
+        assert_eq!(
+            config.client_login_timeout().unwrap(),
+            Duration::from_secs(60)
+        );
+        assert_eq!(route.pool_mode(), "transaction");
+        assert_eq!(route.load_balance_hosts, LoadBalanceHosts::RoundRobin);
+        assert_eq!(route.target_session_attrs, TargetSessionAttrs::Any);
+        assert_eq!(route.server_login_retry, Duration::from_secs(15));
+        assert_eq!(
+            route.options.get("server_reset_query").map(String::as_str),
+            Some("DISCARD ALL")
+        );
+        assert_eq!(
+            route.options.get("server_check_query").map(String::as_str),
+            Some("<empty>")
+        );
+        assert_eq!(
+            route
+                .options
+                .get("server_connect_timeout")
+                .map(String::as_str),
+            Some("15")
+        );
+    }
+
+    #[test]
+    fn runtime_timeout_settings_accept_fractional_seconds() {
+        let dir = TestDir::new("fractional-timeouts");
+        let path = dir.write(
+            "config.ini",
+            "[pgbouncer]\nmax_client_conn = 25\nclient_login_timeout = 0.125\n\
+             client_idle_timeout = 1.25\nidle_transaction_timeout = 2.25\n\
+             query_timeout = 3.5\ntransaction_timeout = 4.75\n\
+             server_connect_timeout = 0.5\nserver_check_delay = 0.25\n\
+             [databases]\napp = host=127.0.0.1 query_wait_timeout=0.375 server_lifetime=2.5\n",
+        );
+        let config = TxnConfig::load(&path).unwrap();
+        let route = config.route("app", "alice").unwrap();
+
+        assert_eq!(config.max_client_conn().unwrap(), 25);
+        assert_eq!(
+            config.client_login_timeout().unwrap(),
+            Duration::from_millis(125)
+        );
+        assert_eq!(
+            route
+                .options
+                .get("server_connect_timeout")
+                .map(String::as_str),
+            Some("0.5")
+        );
+        assert_eq!(
+            route.options.get("client_idle_timeout").map(String::as_str),
+            Some("1.25")
+        );
+        assert_eq!(
+            route
+                .options
+                .get("idle_transaction_timeout")
+                .map(String::as_str),
+            Some("2.25")
+        );
+        assert_eq!(
+            route.options.get("query_timeout").map(String::as_str),
+            Some("3.5")
+        );
+        assert_eq!(
+            route.options.get("transaction_timeout").map(String::as_str),
+            Some("4.75")
+        );
+        assert_eq!(
+            route.options.get("server_check_delay").map(String::as_str),
+            Some("0.25")
+        );
+        assert_eq!(
+            route.options.get("query_wait_timeout").map(String::as_str),
+            Some("0.375")
+        );
+        assert_eq!(
+            route.options.get("server_lifetime").map(String::as_str),
+            Some("2.5")
+        );
     }
 
     #[test]

@@ -82,9 +82,31 @@ impl PoolRegistry {
     /// Marks every existing backend obsolete and keeps each pool available for
     /// queued clients and new backend connections.
     pub fn reconnect(&self, database: Option<&str>) {
+        self.for_each_pool(database, Pool::reconnect);
+    }
+
+    pub fn pause(&self, database: Option<&str>) {
+        self.for_each_pool(database, Pool::pause);
+    }
+
+    pub fn resume(&self, database: Option<&str>) {
+        self.for_each_pool(database, Pool::resume);
+    }
+
+    pub fn kill(&self, database: Option<&str>) {
+        self.for_each_pool(database, Pool::kill);
+    }
+
+    pub fn keys(&self) -> Vec<(String, String)> {
+        let mut keys: Vec<_> = self.pools().keys().cloned().collect();
+        keys.sort_unstable();
+        keys
+    }
+
+    fn for_each_pool(&self, database: Option<&str>, action: fn(&Pool)) {
         for ((name, _), pool) in self.pools().iter() {
             if database.is_none_or(|database| database == name) {
-                pool.reconnect();
+                action(pool);
             }
         }
     }
@@ -113,6 +135,13 @@ mod tests {
             user: "appuser".to_owned(),
             password: password.map(str::to_owned),
             port: 5432,
+            hosts: vec![crate::txn_config::BackendHost {
+                host: "127.0.0.1".to_owned(),
+                port: 5432,
+            }],
+            load_balance_hosts: crate::txn_config::LoadBalanceHosts::RoundRobin,
+            target_session_attrs: crate::txn_config::TargetSessionAttrs::Any,
+            server_tls: crate::txn_tls::ServerTlsConfig::load(&HashMap::new()).unwrap(),
             pool_size,
             server_login_retry: std::time::Duration::from_secs(15),
             options: HashMap::from([

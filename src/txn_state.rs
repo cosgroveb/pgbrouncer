@@ -4,10 +4,11 @@
 //! Every value reported here comes from live state. A SHOW command reads the
 //! registry when it runs, so nothing is cached or synthesized.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt;
 use std::io;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::path::Path;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -17,6 +18,7 @@ use tokio::sync::{Notify, watch};
 
 use crate::protocol::{self, FrameReader};
 use crate::transaction::{BoxStream, Runtime};
+use crate::txn_cancel::{CancelBinding, CancelKey};
 use crate::txn_config::{Level, civil_from_days, log};
 use crate::txn_startup::Login;
 
@@ -27,14 +29,7 @@ const SHUTTING_DOWN: &str = "server shutting down";
 
 /// Commands that upstream PgBouncer accepts but this runtime does not implement.
 /// They fail with an explicit error instead of a fake result.
-const UNSUPPORTED_COMMANDS: &[&str] = &[
-    "disable",
-    "enable",
-    "kill",
-    "kill_client",
-    "select",
-    "wait_close",
-];
+const UNSUPPORTED_COMMANDS: &[&str] = &["select"];
 
 /// Parameters sent to an admin console client after login, as upstream does.
 const ADMIN_PARAMETERS: &[(&str, &str)] = &[
@@ -58,17 +53,63 @@ type SettingCheck = fn(&str) -> Result<String, String>;
 const SETTINGS: &[(&str, SettingCheck)] = &[
     ("pool_mode", check_pool_mode),
     ("default_pool_size", check_positive),
+    ("max_client_conn", check_positive),
     ("max_prepared_statements", check_count),
-    ("query_wait_timeout", check_count),
-    ("query_timeout", check_count),
-    ("transaction_timeout", check_count),
-    ("idle_transaction_timeout", check_count),
-    ("server_lifetime", check_count),
+    ("query_wait_timeout", check_seconds),
+    ("query_timeout", check_seconds),
+    ("transaction_timeout", check_seconds),
+    ("idle_transaction_timeout", check_seconds),
+    ("client_idle_timeout", check_seconds),
+    ("client_login_timeout", check_seconds),
+    ("server_lifetime", check_seconds),
+    ("server_idle_timeout", check_seconds),
+    ("server_connect_timeout", check_seconds),
+    ("server_login_retry", check_seconds),
+    ("server_check_delay", check_seconds),
+    ("server_check_query", check_text),
+    ("server_reset_query", check_text),
+    ("server_reset_query_always", check_boolean),
+    ("load_balance_hosts", check_load_balance_hosts),
+    ("target_session_attrs", check_target_session_attrs),
     ("auth_type", check_auth_type),
     ("client_tls_sslmode", check_client_tls_sslmode),
     ("server_tls_sslmode", check_server_tls_sslmode),
+    ("server_tls_ca_file", check_text),
+    ("server_tls_cert_file", check_text),
+    ("server_tls_key_file", check_text),
     ("ignore_startup_parameters", check_text),
     ("verbose", check_count),
+];
+
+const DATABASE_COLUMNS: &[(&str, Kind)] = &[
+    ("name", Kind::Text),
+    ("host", Kind::Text),
+    ("port", Kind::Int4),
+    ("database", Kind::Text),
+    ("force_user", Kind::Text),
+    ("pool_size", Kind::Int4),
+    ("pool_mode", Kind::Text),
+    ("load_balance_hosts", Kind::Text),
+    ("current_connections", Kind::Int4),
+    ("current_client_connections", Kind::Int4),
+    ("paused", Kind::Int4),
+    ("disabled", Kind::Int4),
+    ("target_session_attrs", Kind::Text),
+];
+
+const POOL_COLUMNS: &[(&str, Kind)] = &[
+    ("database", Kind::Text),
+    ("user", Kind::Text),
+    ("cl_active", Kind::Int4),
+    ("cl_waiting", Kind::Int4),
+    ("sv_active", Kind::Int4),
+    ("sv_idle", Kind::Int4),
+    ("sv_login", Kind::Int4),
+    ("maxwait", Kind::Int4),
+    ("maxwait_us", Kind::Int4),
+    ("pool_mode", Kind::Text),
+    ("load_balance_hosts", Kind::Text),
+    ("target_session_attrs", Kind::Text),
 ];
 
 const VERSION_COLUMNS: &[(&str, Kind)] = &[("version", Kind::Text)];
@@ -154,38 +195,125 @@ impl Control {
         Self {
             shared: Arc::new(Shared {
                 registry: Mutex::new(Registry::default()),
+                cancel_keys: Mutex::new(HashMap::new()),
                 gate,
                 changed: Notify::new(),
                 started: Instant::now(),
                 client_ids: AtomicU64::new(0),
                 server_ids: AtomicU64::new(0),
+                admitted_clients: std::sync::atomic::AtomicUsize::new(0),
             }),
+        }
+    }
+
+    /// Reserves one process-wide client slot until the returned guard drops.
+    pub fn try_admit_client(&self, max: usize) -> Option<ClientAdmission> {
+        let count = &self.shared.admitted_clients;
+        let mut current = count.load(Ordering::Relaxed);
+        loop {
+            if current >= max {
+                return None;
+            }
+            match count.compare_exchange_weak(
+                current,
+                current + 1,
+                Ordering::AcqRel,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => {
+                    return Some(ClientAdmission {
+                        shared: Arc::clone(&self.shared),
+                    });
+                }
+                Err(observed) => current = observed,
+            }
+        }
+    }
+
+    /// Adds a frontend cancellation key only when it is not already in use.
+    pub fn register_cancel_key(&self, key: CancelKey, binding: Arc<CancelBinding>) -> bool {
+        let mut keys = self
+            .shared
+            .cancel_keys
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if keys.contains_key(&key) {
+            return false;
+        }
+        keys.insert(key, binding);
+        true
+    }
+
+    /// Returns the binding for a frontend CancelRequest key.
+    pub fn lookup_cancel_key(&self, key: CancelKey) -> Option<Arc<CancelBinding>> {
+        self.shared
+            .cancel_keys
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(&key)
+            .cloned()
+    }
+
+    /// Removes a key only when it still points to the same session binding.
+    pub fn unregister_cancel_key(&self, key: CancelKey, binding: &Arc<CancelBinding>) {
+        let mut keys = self
+            .shared
+            .cancel_keys
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if keys
+            .get(&key)
+            .is_some_and(|registered| Arc::ptr_eq(registered, binding))
+        {
+            keys.remove(&key);
         }
     }
 
     /// Registers a logged-in client. Counts one client login for the database.
     /// Dropping the returned slot removes the client from the registry.
     pub fn register_client(&self, info: ClientInfo) -> ClientSlot {
+        self.register_client_with_state(info, ClientState::Idle, true)
+    }
+
+    /// Registers an authenticated client that is still waiting for its first
+    /// backend welcome. It is visible to admin commands but does not count as
+    /// a completed client login.
+    pub fn register_pending_client(&self, info: ClientInfo) -> ClientSlot {
+        self.register_client_with_state(info, ClientState::Waiting, false)
+    }
+
+    fn register_client_with_state(
+        &self,
+        info: ClientInfo,
+        state: ClientState,
+        login_complete: bool,
+    ) -> ClientSlot {
         let id = self.shared.client_ids.fetch_add(1, Ordering::Relaxed) + 1;
         let now = SystemTime::now();
+        let (kill_sender, kill_receiver) = watch::channel(false);
         {
             let mut registry = self.shared.registry();
-            registry.stats_for(&info.database).client_logins += 1;
+            if login_complete {
+                registry.stats_for(&info.database).client_logins += 1;
+            }
             registry.clients.insert(
                 id,
                 ClientEntry {
                     info,
                     connect_time: now,
                     request_time: now,
-                    state: ClientState::Idle,
-                    waiting_since: None,
+                    state,
+                    waiting_since: (state == ClientState::Waiting).then(Instant::now),
                     prepared_statements: 0,
+                    login_complete,
+                    kill_sender,
                 },
             );
         }
         ClientSlot {
             id,
             shared: Arc::clone(&self.shared),
+            kill_receiver,
         }
     }
 
@@ -202,6 +330,8 @@ impl Control {
                 request_time: now,
                 state: ServerState::Login,
                 prepared_statements: 0,
+                remote_pid: 0,
+                dns_stale: None,
             },
         );
         ServerSlot {
@@ -274,6 +404,200 @@ impl Control {
         }
     }
 
+    /// Closes admission for new backend checkouts and records a pause.
+    /// A whole-pool pause fails when it is already active. A database pause is
+    /// idempotent, matching the upstream command behavior.
+    pub fn begin_pause(&self, database: Option<&str>) -> Result<(), String> {
+        match database {
+            None => self.modify_gate(|gate| {
+                if std::mem::replace(&mut gate.paused_all, true) {
+                    Err("already paused".to_owned())
+                } else {
+                    Ok(())
+                }
+            }),
+            Some(database) => self.modify_gate(|gate| {
+                if gate.paused_all {
+                    return Err("already paused".to_owned());
+                }
+                gate.paused.insert(database.to_owned());
+                Ok(())
+            }),
+        }
+    }
+
+    /// Pauses pools for KILL. The global pause blocks KILL, while a
+    /// database-specific pause can be reused for another KILL.
+    pub fn begin_kill(&self, database: Option<&str>) -> Result<(), String> {
+        self.modify_gate(|gate| {
+            if gate.paused_all {
+                return Err("already paused".to_owned());
+            }
+            match database {
+                None => return Err("a database list is required".to_owned()),
+                Some(database) => {
+                    gate.paused.insert(database.to_owned());
+                }
+            }
+            Ok(())
+        })
+    }
+
+    /// Pauses every configured database for KILL without creating a global
+    /// pause mode, so each database can resume independently.
+    pub fn begin_kill_all(&self, databases: &[String]) -> Result<(), String> {
+        self.modify_gate(|gate| {
+            if gate.paused_all {
+                return Err("already paused".to_owned());
+            }
+            gate.paused.extend(
+                databases
+                    .iter()
+                    .filter(|database| database.as_str() != ADMIN_DATABASE)
+                    .cloned(),
+            );
+            Ok(())
+        })
+    }
+
+    /// Reopens a paused pool. A whole-pool resume is refused during shutdown.
+    pub fn resume(&self, database: Option<&str>) -> Result<(), String> {
+        match database {
+            None => self.modify_gate(|gate| {
+                if gate.shutdown != ShutdownMode::None {
+                    return Err("pooler is shutting down".to_owned());
+                }
+                if !gate.paused_all {
+                    return Err("pooler is not paused".to_owned());
+                }
+                gate.paused_all = false;
+                Ok(())
+            }),
+            Some(database) => self.modify_gate(|gate| {
+                if gate.paused.remove(database) {
+                    Ok(())
+                } else {
+                    Err(format!("database {database} is not paused"))
+                }
+            }),
+        }
+    }
+
+    /// Prevents new clients from logging in to a database.
+    pub fn disable_database(&self, database: &str) {
+        self.modify_gate(|gate| gate.disabled.insert(database.to_owned()));
+    }
+
+    /// Allows new clients to log in to a database.
+    pub fn enable_database(&self, database: &str) {
+        self.modify_gate(|gate| gate.disabled.remove(database));
+    }
+
+    /// Returns whether the database refuses new client logins.
+    pub fn database_disabled(&self, database: &str) -> bool {
+        self.gate().disabled.contains(database)
+    }
+
+    /// Sends a close request to one registered client by its SHOW CLIENTS id.
+    pub fn kill_client(&self, id: u64) -> bool {
+        let sender = self
+            .shared
+            .registry()
+            .clients
+            .get(&id)
+            .map(|client| client.kill_sender.clone());
+        if let Some(sender) = sender {
+            let _ = sender.send(true);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Sends close requests to clients in a pool. Admin-console clients stay
+    /// connected when KILL applies to all pools.
+    pub fn kill_clients(&self, database: Option<&str>) -> Vec<u64> {
+        let clients: Vec<_> = self
+            .shared
+            .registry()
+            .clients
+            .iter()
+            .filter(|client| {
+                client.1.info.database != ADMIN_DATABASE
+                    && database.is_none_or(|name| client.1.info.database == name)
+            })
+            .map(|(id, client)| (*id, client.kill_sender.clone()))
+            .collect();
+        let mut ids = Vec::with_capacity(clients.len());
+        for (id, sender) in clients {
+            let _ = sender.send(true);
+            ids.push(id);
+        }
+        ids
+    }
+
+    /// Waits until the selected client sessions have removed their slots.
+    pub async fn wait_clients_removed(&self, ids: &[u64]) {
+        if ids.is_empty() {
+            return;
+        }
+        loop {
+            let changed = self.shared.changed.notified();
+            tokio::pin!(changed);
+            changed.as_mut().enable();
+            let remaining = {
+                let registry = self.shared.registry();
+                ids.iter().any(|id| registry.clients.contains_key(id))
+            };
+            if !remaining {
+                return;
+            }
+            changed.await;
+        }
+    }
+
+    /// Waits for server slots that belong to pool generations already marked
+    /// obsolete by RECONNECT or RELOAD.
+    pub async fn wait_close(&self, database: Option<&str>) {
+        loop {
+            let changed = self.shared.changed.notified();
+            tokio::pin!(changed);
+            changed.as_mut().enable();
+            let remaining = {
+                let registry = self.shared.registry();
+                registry.servers.values().any(|server| {
+                    server.close_needed()
+                        && server.info.database != ADMIN_DATABASE
+                        && database.is_none_or(|name| server.info.database == name)
+                })
+            };
+            if !remaining {
+                return;
+            }
+            changed.await;
+        }
+    }
+
+    /// Waits until the selected pools have no backend server slots.
+    pub async fn wait_servers_closed(&self, database: Option<&str>) {
+        loop {
+            let changed = self.shared.changed.notified();
+            tokio::pin!(changed);
+            changed.as_mut().enable();
+            let remaining = {
+                let registry = self.shared.registry();
+                registry.servers.values().any(|server| {
+                    server.info.database != ADMIN_DATABASE
+                        && database.is_none_or(|name| server.info.database == name)
+                })
+            };
+            if !remaining {
+                return;
+            }
+            changed.await;
+        }
+    }
+
     /// The current shutdown mode. Accept new logins only when this is `None`.
     pub fn shutdown_mode(&self) -> ShutdownMode {
         self.gate().shutdown
@@ -293,17 +617,48 @@ impl Control {
         }
     }
 
+    /// Resolves when shutdown refuses new backend work. Existing clients may
+    /// continue to check out servers during `WaitForClients`.
+    pub async fn shutdown_refuses_work(&self) -> ShutdownMode {
+        let mut gate = self.shared.gate.subscribe();
+        loop {
+            let mode = gate.borrow_and_update().shutdown;
+            if matches!(mode, ShutdownMode::WaitForServers | ShutdownMode::Immediate) {
+                return mode;
+            }
+            if gate.changed().await.is_err() {
+                return ShutdownMode::None;
+            }
+        }
+    }
+
     /// Resolves when the process may exit. `WaitForServers` waits for no active
     /// servers. `WaitForClients` waits for no registered clients. `Immediate`
     /// resolves at once.
     pub async fn shutdown_complete(&self) -> ShutdownMode {
-        let mode = self.shutdown_requested().await;
+        let mut gate = self.shared.gate.subscribe();
         loop {
             let notified = self.shared.changed.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            let mode = gate.borrow_and_update().shutdown;
+            if mode == ShutdownMode::None {
+                if gate.changed().await.is_err() {
+                    return ShutdownMode::None;
+                }
+                continue;
+            }
             if self.drained(mode) {
                 return mode;
             }
-            notified.await;
+            tokio::select! {
+                _ = notified => {},
+                changed = gate.changed() => {
+                    if changed.is_err() {
+                        return ShutdownMode::None;
+                    }
+                }
+            }
         }
     }
 
@@ -337,21 +692,6 @@ impl Control {
             .gate
             .send_modify(|gate| result = Some(change(gate)));
         result.expect("send_modify always runs its closure")
-    }
-
-    /// Waits until no server is active. `None` covers every database.
-    async fn wait_servers_idle(&self, database: Option<&str>) {
-        loop {
-            let notified = self.shared.changed.notified();
-            let busy = self.shared.registry().servers.values().any(|server| {
-                server.state == ServerState::Active
-                    && database.is_none_or(|name| server.info.database == name)
-            });
-            if !busy {
-                return;
-            }
-            notified.await;
-        }
     }
 
     fn client_table(&self) -> Table {
@@ -408,10 +748,14 @@ impl Control {
                 format_timestamp(server.request_time),
                 "0".to_owned(),
                 "0".to_owned(),
-                "0".to_owned(),
+                if server.close_needed() {
+                    "1".to_owned()
+                } else {
+                    "0".to_owned()
+                },
                 String::new(),
                 String::new(),
-                "0".to_owned(),
+                server.remote_pid.to_string(),
                 String::new(),
                 String::new(),
                 server.prepared_statements.to_string(),
@@ -505,18 +849,48 @@ impl fmt::Debug for Control {
 pub struct ClientSlot {
     id: u64,
     shared: Arc<Shared>,
+    kill_receiver: watch::Receiver<bool>,
 }
 
 impl ClientSlot {
-    #[cfg(test)]
     pub fn id(&self) -> u64 {
         self.id
+    }
+
+    /// Completes when KILL or KILL_CLIENT requests this session to close.
+    pub async fn cancelled(&mut self) {
+        loop {
+            if *self.kill_receiver.borrow_and_update() {
+                return;
+            }
+            if self.kill_receiver.changed().await.is_err() {
+                return;
+            }
+        }
     }
 
     pub fn set_state(&self, state: ClientState) {
         if let Some(client) = self.shared.registry().clients.get_mut(&self.id) {
             client.set_state(state);
         }
+    }
+
+    /// Counts a client login after the backend welcome reaches the frontend.
+    /// Repeated calls do not change the login count.
+    pub fn mark_login_complete(&self) {
+        let mut registry = self.shared.registry();
+        let database = {
+            let Some(client) = registry.clients.get_mut(&self.id) else {
+                return;
+            };
+            if client.login_complete {
+                return;
+            }
+            client.login_complete = true;
+            client.set_state(ClientState::Idle);
+            client.info.database.clone()
+        };
+        registry.stats_for(&database).client_logins += 1;
     }
 
     pub fn set_prepared_statements(&self, count: usize) {
@@ -540,6 +914,35 @@ pub struct ServerSlot {
 }
 
 impl ServerSlot {
+    pub fn set_dns_staleness(&self, flag: Arc<AtomicBool>) {
+        if let Some(server) = self.shared.registry().servers.get_mut(&self.id) {
+            server.dns_stale = Some(flag);
+        }
+    }
+
+    /// Updates the actual peer address selected for a backend connection.
+    pub fn set_endpoint(&self, remote_addr: String, remote_port: u16) {
+        if let Some(server) = self.shared.registry().servers.get_mut(&self.id) {
+            server.info.remote_addr = remote_addr;
+            server.info.remote_port = remote_port;
+        }
+    }
+
+    /// Updates the local socket endpoint used by a backend connection.
+    pub fn set_local_endpoint(&self, local_addr: String, local_port: u16) {
+        if let Some(server) = self.shared.registry().servers.get_mut(&self.id) {
+            server.info.local_addr = local_addr;
+            server.info.local_port = local_port;
+        }
+    }
+
+    /// Updates the PostgreSQL process ID reported by SHOW SERVERS.
+    pub fn set_remote_pid(&self, remote_pid: u32) {
+        if let Some(server) = self.shared.registry().servers.get_mut(&self.id) {
+            server.remote_pid = remote_pid;
+        }
+    }
+
     pub fn set_state(&self, state: ServerState) {
         if let Some(server) = self.shared.registry().servers.get_mut(&self.id) {
             server.state = state;
@@ -581,6 +984,7 @@ pub struct ServerInfo {
     pub remote_port: u16,
     pub local_addr: String,
     pub local_port: u16,
+    pub close_needed: Arc<AtomicBool>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -642,11 +1046,24 @@ pub enum ShutdownMode {
 
 struct Shared {
     registry: Mutex<Registry>,
+    cancel_keys: Mutex<HashMap<CancelKey, Arc<CancelBinding>>>,
     gate: watch::Sender<Gate>,
     changed: Notify,
     started: Instant,
     client_ids: AtomicU64,
     server_ids: AtomicU64,
+    admitted_clients: std::sync::atomic::AtomicUsize,
+}
+
+/// Holds one process-wide client admission slot.
+pub struct ClientAdmission {
+    shared: Arc<Shared>,
+}
+
+impl Drop for ClientAdmission {
+    fn drop(&mut self) {
+        self.shared.admitted_clients.fetch_sub(1, Ordering::AcqRel);
+    }
 }
 
 impl Shared {
@@ -675,6 +1092,8 @@ struct ClientEntry {
     state: ClientState,
     waiting_since: Option<Instant>,
     prepared_statements: usize,
+    login_complete: bool,
+    kill_sender: watch::Sender<bool>,
 }
 
 impl ClientEntry {
@@ -693,6 +1112,18 @@ struct ServerEntry {
     request_time: SystemTime,
     state: ServerState,
     prepared_statements: usize,
+    remote_pid: u32,
+    dns_stale: Option<Arc<AtomicBool>>,
+}
+
+impl ServerEntry {
+    fn close_needed(&self) -> bool {
+        self.info.close_needed.load(Ordering::Relaxed)
+            || self
+                .dns_stale
+                .as_ref()
+                .is_some_and(|flag| flag.load(Ordering::Relaxed))
+    }
 }
 
 /// Counters for one database. Field names follow the upstream SHOW columns.
@@ -716,6 +1147,7 @@ struct Totals {
 struct Gate {
     paused_all: bool,
     paused: BTreeSet<String>,
+    disabled: BTreeSet<String>,
     shutdown: ShutdownMode,
 }
 
@@ -830,7 +1262,7 @@ pub async fn serve_admin(
 
     // Admin clients are listed like any other client. The row shows "idle"
     // because no server is ever assigned to them.
-    let _admin = rt.control.register_client(ClientInfo {
+    let mut admin_slot = rt.control.register_client(ClientInfo {
         user: login.user.clone(),
         database: login.database.clone(),
         remote_addr: String::new(),
@@ -844,12 +1276,19 @@ pub async fn serve_admin(
             .unwrap_or_default(),
     });
 
-    while let Some(frame) = reader.read_frame().await? {
+    loop {
+        let frame = tokio::select! {
+            frame = reader.read_frame() => frame?,
+            _ = admin_slot.cancelled() => break,
+        };
+        let Some(frame) = frame else {
+            break;
+        };
         match protocol::frame_kind(&frame) {
             b'Q' => {
                 let query = query_text(protocol::frame_body(&frame))?;
                 let reply = match parse_command(query) {
-                    Ok(command) => run_command(&rt, command).await,
+                    Ok(command) => run_command(&rt, command, admin_slot.id()).await,
                     Err(error) => Err(error),
                 };
                 let mut bytes = match reply {
@@ -913,7 +1352,11 @@ fn query_text(body: &[u8]) -> io::Result<&str> {
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "admin query is not UTF-8"))
 }
 
-async fn run_command(rt: &Runtime, command: Command) -> Result<Vec<u8>, CommandError> {
+async fn run_command(
+    rt: &Runtime,
+    command: Command,
+    admin_client_id: u64,
+) -> Result<Vec<u8>, CommandError> {
     match command {
         Command::Show(item) => show(rt, &item),
         Command::Set { key, value } => {
@@ -925,7 +1368,12 @@ async fn run_command(rt: &Runtime, command: Command) -> Result<Vec<u8>, CommandE
                 Some(database) => log(Level::Log, format!("PAUSE '{database}' command issued")),
                 None => log(Level::Log, "PAUSE command issued"),
             }
-            pause(rt, database.as_deref()).await?;
+            if let Some(database) = database.as_deref() {
+                check_database(rt, "pause", database)?;
+            }
+            rt.pause_pools(database.as_deref())
+                .await
+                .map_err(CommandError::new)?;
             Ok(command_complete("PAUSE")?)
         }
         Command::Resume(database) => {
@@ -933,7 +1381,11 @@ async fn run_command(rt: &Runtime, command: Command) -> Result<Vec<u8>, CommandE
                 Some(database) => log(Level::Log, format!("RESUME '{database}' command issued")),
                 None => log(Level::Log, "RESUME command issued"),
             }
-            resume(rt, database.as_deref())?;
+            if let Some(database) = database.as_deref() {
+                check_database(rt, "resume", database)?;
+            }
+            rt.resume_pools(database.as_deref())
+                .map_err(CommandError::new)?;
             Ok(command_complete("RESUME")?)
         }
         Command::Shutdown(mode) => {
@@ -960,6 +1412,85 @@ async fn run_command(rt: &Runtime, command: Command) -> Result<Vec<u8>, CommandE
             rt.reconnect_pools(database.as_deref());
             Ok(command_complete("RECONNECT")?)
         }
+        Command::Disable(database) => {
+            let database = database
+                .as_deref()
+                .ok_or_else(|| CommandError::new("a database is required"))?;
+            check_database(rt, "disable", database)?;
+            log(Level::Log, format!("DISABLE '{database}' command issued"));
+            rt.control.disable_database(database);
+            Ok(command_complete("DISABLE")?)
+        }
+        Command::Enable(database) => {
+            let database = database
+                .as_deref()
+                .ok_or_else(|| CommandError::new("a database is required"))?;
+            check_database(rt, "enable", database)?;
+            log(Level::Log, format!("ENABLE '{database}' command issued"));
+            rt.control.enable_database(database);
+            Ok(command_complete("ENABLE")?)
+        }
+        Command::Kill(database) => {
+            if let Some(database) = database.as_deref() {
+                check_database(rt, "kill", database)?;
+                log(Level::Log, format!("KILL '{database}' command issued"));
+                rt.control
+                    .begin_kill(Some(database))
+                    .map_err(CommandError::new)?;
+            } else {
+                log(Level::Log, "KILL command issued");
+                let mut databases: BTreeSet<String> = {
+                    let config = rt.config.read().unwrap_or_else(PoisonError::into_inner);
+                    config
+                        .databases
+                        .keys()
+                        .filter(|database| database.as_str() != ADMIN_DATABASE)
+                        .cloned()
+                        .collect()
+                };
+                databases.extend(
+                    rt.registry
+                        .keys()
+                        .into_iter()
+                        .map(|(database, _)| database)
+                        .filter(|database| database != ADMIN_DATABASE),
+                );
+                rt.control
+                    .begin_kill_all(&databases.into_iter().collect::<Vec<_>>())
+                    .map_err(CommandError::new)?;
+            }
+            rt.registry.kill(database.as_deref());
+            let victims = rt.control.kill_clients(database.as_deref());
+            rt.control.wait_clients_removed(&victims).await;
+            rt.control.wait_servers_closed(database.as_deref()).await;
+            Ok(command_complete("KILL")?)
+        }
+        Command::KillClient(client_id) => {
+            let parsed = client_id
+                .as_deref()
+                .and_then(|value| value.parse::<u64>().ok())
+                .ok_or_else(|| CommandError::new("invalid client pointer supplied"))?;
+            if !rt.control.kill_client(parsed) {
+                return Err(CommandError::new("client not found"));
+            }
+            if parsed != admin_client_id {
+                rt.control.wait_clients_removed(&[parsed]).await;
+            }
+            Ok(command_complete("KILL_CLIENT")?)
+        }
+        Command::WaitClose(database) => {
+            if let Some(database) = database.as_deref() {
+                check_database(rt, "wait in", database)?;
+                log(
+                    Level::Log,
+                    format!("WAIT_CLOSE '{database}' command issued"),
+                );
+            } else {
+                log(Level::Log, "WAIT_CLOSE command issued");
+            }
+            rt.control.wait_close(database.as_deref()).await;
+            Ok(command_complete("WAIT_CLOSE")?)
+        }
         Command::Reload => {
             reload(rt)?;
             Ok(command_complete("RELOAD")?)
@@ -977,6 +1508,9 @@ fn show(rt: &Runtime, item: &str) -> Result<Vec<u8>, CommandError> {
             table.push(vec![format!("pgbrouncer {}", env!("CARGO_PKG_VERSION"))]);
             table
         }
+        "config" => config_table(rt),
+        "databases" => database_table(rt)?,
+        "pools" => pool_table(rt)?,
         "clients" => rt.control.client_table(),
         "servers" => rt.control.server_table(),
         "stats" => rt.control.stats_table(),
@@ -986,68 +1520,202 @@ fn show(rt: &Runtime, item: &str) -> Result<Vec<u8>, CommandError> {
     Ok(table.encode("SHOW")?)
 }
 
-/// Validates the value, then stores it in the global options. Reconcile pools
-/// after a change so later checkouts use the effective settings.
+fn config_table(rt: &Runtime) -> Table {
+    let config = rt.config.read().unwrap_or_else(PoisonError::into_inner);
+    let mut defaults = HashMap::new();
+    crate::txn_config::set_transaction_defaults(&mut defaults);
+    let mut table = Table::new(&[
+        ("key", Kind::Text),
+        ("value", Kind::Text),
+        ("default", Kind::Text),
+        ("changeable", Kind::Text),
+    ]);
+    for (key, value) in config.options.iter().collect::<BTreeMap<_, _>>() {
+        let changeable = !crate::txn_config::NO_RELOAD_SETTINGS.contains(&key.as_str());
+        table.push_nullable(vec![
+            Some(key.clone()),
+            Some(value.clone()),
+            defaults.get(key).cloned(),
+            Some(if changeable { "yes" } else { "no" }.to_owned()),
+        ]);
+    }
+    table
+}
+
+fn database_table(rt: &Runtime) -> io::Result<Table> {
+    let config = rt.config.read().unwrap_or_else(PoisonError::into_inner);
+    let gate = rt.control.shared.gate.borrow().clone();
+    let registry = rt.control.shared.registry();
+    let mut connections: HashMap<&str, (usize, usize)> = HashMap::new();
+    for entry in registry.servers.values() {
+        connections.entry(&entry.info.database).or_default().0 += 1;
+    }
+    for entry in registry.clients.values() {
+        connections.entry(&entry.info.database).or_default().1 += 1;
+    }
+    let mut databases: Vec<_> = config.databases.iter().collect();
+    databases.sort_unstable_by_key(|(name, _)| *name);
+    let mut table = Table::new(DATABASE_COLUMNS);
+    for (name, settings) in databases {
+        let route = config.route(name, "")?;
+        let (servers, clients) = connections.get(name.as_str()).copied().unwrap_or_default();
+        table.push_nullable(vec![
+            Some(name.clone()),
+            Some(route.host.clone()),
+            Some(route.port.to_string()),
+            Some(route.database.clone()),
+            settings.get("user").cloned(),
+            Some(route.pool_size.to_string()),
+            Some(route.pool_mode().to_owned()),
+            load_balance_column(&route),
+            Some(servers.to_string()),
+            Some(clients.to_string()),
+            Some(u8::from(gate.is_paused(name)).to_string()),
+            Some(u8::from(gate.disabled.contains(name)).to_string()),
+            route.options.get("target_session_attrs").cloned(),
+        ]);
+    }
+    Ok(table)
+}
+
+fn load_balance_column(route: &crate::txn_config::Route) -> Option<String> {
+    if route.hosts.len() > 1 {
+        route.options.get("load_balance_hosts").cloned()
+    } else {
+        None
+    }
+}
+
+#[derive(Default)]
+struct PoolCounts {
+    clients: usize,
+    waiting: usize,
+    active: usize,
+    idle: usize,
+    login: usize,
+    longest_wait: Duration,
+}
+
+fn pool_table(rt: &Runtime) -> io::Result<Table> {
+    let config = rt.config.read().unwrap_or_else(PoisonError::into_inner);
+    let mut pools: BTreeMap<_, _> = rt
+        .registry
+        .keys()
+        .into_iter()
+        .map(|key| (key, PoolCounts::default()))
+        .collect();
+    let registry = rt.control.shared.registry();
+    for client in registry.clients.values() {
+        let db = &client.info.database;
+        let user = config
+            .databases
+            .get(db)
+            .and_then(|settings| settings.get("user"))
+            .unwrap_or(&client.info.user);
+        if let Some(counts) = pools.get_mut(&(db.clone(), user.clone())) {
+            if let Some(since) = client.waiting_since {
+                counts.waiting += 1;
+                counts.longest_wait = counts.longest_wait.max(since.elapsed());
+            } else {
+                counts.clients += 1;
+            }
+        }
+    }
+    for server in registry.servers.values() {
+        let key = (server.info.database.clone(), server.info.user.clone());
+        if let Some(counts) = pools.get_mut(&key) {
+            match server.state {
+                ServerState::Active => counts.active += 1,
+                ServerState::Idle => counts.idle += 1,
+                ServerState::Login => counts.login += 1,
+            }
+        }
+    }
+    drop(registry);
+    let mut table = Table::new(POOL_COLUMNS);
+    for ((database, user), counts) in pools {
+        let route = config.route(&database, &user)?;
+        table.push_nullable(vec![
+            Some(database),
+            Some(user),
+            Some(counts.clients.to_string()),
+            Some(counts.waiting.to_string()),
+            Some(counts.active.to_string()),
+            Some(counts.idle.to_string()),
+            Some(counts.login.to_string()),
+            Some(counts.longest_wait.as_secs().to_string()),
+            Some(counts.longest_wait.subsec_micros().to_string()),
+            Some(route.pool_mode().to_owned()),
+            load_balance_column(&route),
+            route.options.get("target_session_attrs").cloned(),
+        ]);
+    }
+    Ok(table)
+}
+
+/// Validates the value, then updates configuration and its TLS snapshot
+/// together. Reconcile pools after a change so later checkouts use the new
+/// effective settings.
 fn set_setting(rt: &Runtime, key: &str, value: &str) -> Result<(), CommandError> {
     let Some((name, check)) = SETTINGS.iter().find(|(name, _)| *name == key) else {
         return Err(CommandError::new(format!("unsupported setting: {key}")));
     };
     let value = check(value).map_err(CommandError::new)?;
-    rt.config
-        .write()
-        .unwrap_or_else(PoisonError::into_inner)
-        .options
-        .insert((*name).to_owned(), value);
+    let mut config = rt.config.write().unwrap_or_else(PoisonError::into_inner);
+    let value = if is_server_tls_path(name) {
+        resolve_set_path(&config.config_path, &value)?
+    } else {
+        value
+    };
+    let mut options = config.options.clone();
+    options.insert((*name).to_owned(), value);
+    let server_tls = if is_server_tls_setting(name) {
+        crate::txn_tls::ServerTlsConfig::load(&options)
+            .map_err(|error| CommandError::new(format!("invalid {name}: {error}")))?
+    } else {
+        Arc::clone(&config.server_tls)
+    };
+    config.options = options;
+    config.server_tls = server_tls;
+    drop(config);
     rt.reconcile_pools();
     Ok(())
 }
 
-async fn pause(rt: &Runtime, database: Option<&str>) -> Result<(), CommandError> {
-    match database {
-        None => {
-            let was_paused = rt
-                .control
-                .modify_gate(|gate| std::mem::replace(&mut gate.paused_all, true));
-            if was_paused {
-                return Err(CommandError::new("already paused"));
-            }
-            rt.control.wait_servers_idle(None).await;
-        }
-        Some(database) => {
-            check_database(rt, "pause", database)?;
-            rt.control
-                .modify_gate(|gate| gate.paused.insert(database.to_owned()));
-            rt.control.wait_servers_idle(Some(database)).await;
-        }
-    }
-    Ok(())
+fn is_server_tls_setting(name: &str) -> bool {
+    matches!(
+        name,
+        "server_tls_sslmode"
+            | "server_tls_ca_file"
+            | "server_tls_cert_file"
+            | "server_tls_key_file"
+    )
 }
 
-fn resume(rt: &Runtime, database: Option<&str>) -> Result<(), CommandError> {
-    match database {
-        None => rt.control.modify_gate(|gate| {
-            if gate.shutdown != ShutdownMode::None {
-                return Err(CommandError::new("pooler is shutting down"));
-            }
-            if !gate.paused_all {
-                return Err(CommandError::new("pooler is not paused"));
-            }
-            gate.paused_all = false;
-            Ok(())
-        }),
-        Some(database) => {
-            check_database(rt, "resume", database)?;
-            rt.control.modify_gate(|gate| {
-                if gate.paused.remove(database) {
-                    Ok(())
-                } else {
-                    Err(CommandError::new(format!(
-                        "database {database} is not paused"
-                    )))
-                }
-            })
-        }
+fn is_server_tls_path(name: &str) -> bool {
+    matches!(
+        name,
+        "server_tls_ca_file" | "server_tls_cert_file" | "server_tls_key_file"
+    )
+}
+
+fn resolve_set_path(config_path: &Path, value: &str) -> Result<String, CommandError> {
+    if value.is_empty() || value == "<empty>" {
+        return Ok(value.to_owned());
     }
+    let path = Path::new(value);
+    let resolved = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        config_path
+            .parent()
+            .unwrap_or_else(|| Path::new("."))
+            .join(path)
+    };
+    resolved
+        .into_os_string()
+        .into_string()
+        .map_err(|_| CommandError::new("TLS file path is not valid UTF-8"))
 }
 
 /// Re-reads the config file and replaces the runtime config. SET values are
@@ -1102,6 +1770,30 @@ fn check_positive(value: &str) -> Result<String, String> {
     }
 }
 
+fn check_seconds(value: &str) -> Result<String, String> {
+    let seconds = value
+        .parse::<f64>()
+        .map_err(|_| format!("{value} is not a non-negative number of seconds"))?;
+    if !seconds.is_finite() || seconds < 0.0 {
+        return Err(format!("{value} is not a non-negative number of seconds"));
+    }
+    std::time::Duration::try_from_secs_f64(seconds)
+        .map_err(|_| format!("{value} is outside the supported duration range"))?;
+    Ok(if seconds == 0.0 {
+        "0".to_owned()
+    } else {
+        seconds.to_string()
+    })
+}
+
+fn check_boolean(value: &str) -> Result<String, String> {
+    match value.to_ascii_lowercase().as_str() {
+        "1" | "yes" | "true" | "on" => Ok("1".to_owned()),
+        "0" | "no" | "false" | "off" => Ok("0".to_owned()),
+        _ => Err(format!("invalid boolean value: {value}")),
+    }
+}
+
 fn check_text(value: &str) -> Result<String, String> {
     if value.contains('\0') {
         Err("value cannot contain NUL bytes".to_owned())
@@ -1111,7 +1803,7 @@ fn check_text(value: &str) -> Result<String, String> {
 }
 
 fn check_auth_type(value: &str) -> Result<String, String> {
-    if ["trust", "plain", "md5", "scram-sha-256"]
+    if ["trust", "plain", "md5", "scram-sha-256", "hba"]
         .iter()
         .any(|supported| value.eq_ignore_ascii_case(supported))
     {
@@ -1124,11 +1816,23 @@ fn check_auth_type(value: &str) -> Result<String, String> {
 }
 
 fn check_client_tls_sslmode(value: &str) -> Result<String, String> {
-    crate::txn_config::validate_tls_sslmode("client_tls_sslmode", value)
+    if value.eq_ignore_ascii_case("disable") {
+        Ok("disable".to_owned())
+    } else {
+        Err("client-facing TLS is not supported".to_owned())
+    }
 }
 
 fn check_server_tls_sslmode(value: &str) -> Result<String, String> {
     crate::txn_config::validate_tls_sslmode("server_tls_sslmode", value)
+}
+
+fn check_load_balance_hosts(value: &str) -> Result<String, String> {
+    crate::txn_config::validate_load_balance_hosts(value)
+}
+
+fn check_target_session_attrs(value: &str) -> Result<String, String> {
+    crate::txn_config::validate_target_session_attrs(value)
 }
 
 #[derive(Debug, Eq, PartialEq)]
@@ -1139,6 +1843,11 @@ enum Command {
     Resume(Option<String>),
     Shutdown(ShutdownMode),
     Reconnect(Option<String>),
+    Disable(Option<String>),
+    Enable(Option<String>),
+    Kill(Option<String>),
+    KillClient(Option<String>),
+    WaitClose(Option<String>),
     Reload,
     Unsupported(String),
 }
@@ -1271,6 +1980,26 @@ fn parse_command(query: &str) -> Result<Command, CommandError> {
         ("reconnect", [database]) => {
             Command::Reconnect(Some(database.value().ok_or_else(invalid)?.to_owned()))
         }
+        ("disable", []) => Command::Disable(None),
+        ("disable", [database]) => {
+            Command::Disable(Some(database.value().ok_or_else(invalid)?.to_owned()))
+        }
+        ("enable", []) => Command::Enable(None),
+        ("enable", [database]) => {
+            Command::Enable(Some(database.value().ok_or_else(invalid)?.to_owned()))
+        }
+        ("kill", []) => Command::Kill(None),
+        ("kill", [database]) => {
+            Command::Kill(Some(database.value().ok_or_else(invalid)?.to_owned()))
+        }
+        ("kill_client", []) => Command::KillClient(None),
+        ("kill_client", [client_id]) => {
+            Command::KillClient(Some(client_id.value().ok_or_else(invalid)?.to_owned()))
+        }
+        ("wait_close", []) => Command::WaitClose(None),
+        ("wait_close", [database]) => {
+            Command::WaitClose(Some(database.value().ok_or_else(invalid)?.to_owned()))
+        }
         ("reload", []) => Command::Reload,
         (name, _) if UNSUPPORTED_COMMANDS.contains(&name) => Command::Unsupported(name.to_owned()),
         _ => return Err(invalid()),
@@ -1336,7 +2065,7 @@ impl Kind {
 /// so clients receive integers.
 struct Table {
     columns: &'static [(&'static str, Kind)],
-    rows: Vec<Vec<String>>,
+    rows: Vec<Vec<Option<String>>>,
 }
 
 impl Table {
@@ -1348,6 +2077,10 @@ impl Table {
     }
 
     fn push(&mut self, row: Vec<String>) {
+        self.push_nullable(row.into_iter().map(Some).collect());
+    }
+
+    fn push_nullable(&mut self, row: Vec<Option<String>>) {
         debug_assert_eq!(row.len(), self.columns.len());
         self.rows.push(row);
     }
@@ -1371,8 +2104,12 @@ impl Table {
             let mut body = Vec::new();
             body.extend_from_slice(&(row.len() as u16).to_be_bytes());
             for value in row {
-                body.extend_from_slice(&(value.len() as i32).to_be_bytes());
-                body.extend_from_slice(value.as_bytes());
+                if let Some(value) = value {
+                    body.extend_from_slice(&(value.len() as i32).to_be_bytes());
+                    body.extend_from_slice(value.as_bytes());
+                } else {
+                    body.extend_from_slice(&(-1i32).to_be_bytes());
+                }
             }
             out.extend_from_slice(&protocol::frame(b'D', &body)?);
         }
@@ -1429,6 +2166,7 @@ mod tests {
             remote_port: 5432,
             local_addr: "127.0.0.1".to_owned(),
             local_port: 40000,
+            close_needed: Arc::new(AtomicBool::new(false)),
         }
     }
 
@@ -1472,7 +2210,23 @@ mod tests {
         );
         assert_eq!(
             parse_command("KILL p0").unwrap(),
-            Command::Unsupported("kill".to_owned())
+            Command::Kill(Some("p0".to_owned()))
+        );
+        assert_eq!(
+            parse_command("DISABLE p0").unwrap(),
+            Command::Disable(Some("p0".to_owned()))
+        );
+        assert_eq!(
+            parse_command("ENABLE p0").unwrap(),
+            Command::Enable(Some("p0".to_owned()))
+        );
+        assert_eq!(
+            parse_command("KILL_CLIENT 42").unwrap(),
+            Command::KillClient(Some("42".to_owned()))
+        );
+        assert_eq!(
+            parse_command("WAIT_CLOSE p0").unwrap(),
+            Command::WaitClose(Some("p0".to_owned()))
         );
     }
 
@@ -1492,6 +2246,24 @@ mod tests {
     }
 
     #[test]
+    fn parses_database_control_commands_as_implemented_commands() {
+        for query in [
+            "DISABLE p0",
+            "ENABLE p0",
+            "KILL",
+            "KILL p0",
+            "KILL_CLIENT 42",
+            "WAIT_CLOSE",
+            "WAIT_CLOSE p0",
+        ] {
+            assert!(
+                !matches!(parse_command(query), Ok(Command::Unsupported(_))),
+                "treated implemented command as unsupported: {query}"
+            );
+        }
+    }
+
+    #[test]
     fn setting_values_are_validated() {
         assert_eq!(check_pool_mode("Transaction").unwrap(), "transaction");
         assert!(check_pool_mode("session").is_err());
@@ -1499,6 +2271,99 @@ mod tests {
         assert!(check_count("-1").is_err());
         assert!(check_positive("0").is_err());
         assert_eq!(check_positive("5").unwrap(), "5");
+        assert_eq!(check_seconds("0.125").unwrap(), "0.125");
+        assert!(check_seconds("NaN").is_err());
+        assert!(check_seconds("-1").is_err());
+        assert_eq!(check_boolean("yes").unwrap(), "1");
+        assert_eq!(check_boolean("OFF").unwrap(), "0");
+        assert_eq!(
+            check_load_balance_hosts("ROUND-ROBIN").unwrap(),
+            "round-robin"
+        );
+        assert_eq!(
+            check_target_session_attrs("Read-Only").unwrap(),
+            "read-only"
+        );
+        assert_eq!(
+            check_server_tls_sslmode("VERIFY-FULL").unwrap(),
+            "verify-full"
+        );
+        assert!(check_client_tls_sslmode("require").is_err());
+    }
+
+    #[test]
+    fn admin_set_updates_transaction_timeout_settings() {
+        let dir = std::env::temp_dir().join(format!(
+            "pgbrouncer-state-set-timeouts-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let config_path = dir.join("config.ini");
+        std::fs::write(
+            &config_path,
+            "[pgbouncer]\n[databases]\napp = host=127.0.0.1\n",
+        )
+        .unwrap();
+        let runtime = Runtime::new(crate::txn_config::TxnConfig::load(&config_path).unwrap());
+
+        set_setting(&runtime, "client_login_timeout", "0.125").unwrap();
+        set_setting(&runtime, "server_login_retry", "0.25").unwrap();
+        set_setting(&runtime, "max_client_conn", "8").unwrap();
+        let config = runtime
+            .config
+            .read()
+            .unwrap_or_else(PoisonError::into_inner);
+
+        assert_eq!(
+            config.client_login_timeout().unwrap(),
+            Duration::from_millis(125)
+        );
+        assert_eq!(config.max_client_conn().unwrap(), 8);
+        assert_eq!(
+            config.route("app", "alice").unwrap().server_login_retry,
+            Duration::from_millis(250)
+        );
+        drop(config);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn admin_set_keeps_tls_options_and_snapshot_atomic_on_invalid_material() {
+        let dir =
+            std::env::temp_dir().join(format!("pgbrouncer-state-set-tls-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let config_path = dir.join("config.ini");
+        std::fs::write(
+            &config_path,
+            "[pgbouncer]\n[databases]\napp = host=127.0.0.1\n",
+        )
+        .unwrap();
+        std::fs::write(dir.join("bad-ca.pem"), "not a certificate\n").unwrap();
+        let runtime = Runtime::new(crate::txn_config::TxnConfig::load(&config_path).unwrap());
+
+        set_setting(&runtime, "server_tls_sslmode", "VERIFY-FULL").unwrap();
+        let before = runtime
+            .config
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .server_tls
+            .fingerprint();
+        assert!(set_setting(&runtime, "server_tls_ca_file", "bad-ca.pem").is_err());
+
+        let config = runtime
+            .config
+            .read()
+            .unwrap_or_else(PoisonError::into_inner);
+        assert!(!config.options.contains_key("server_tls_ca_file"));
+        assert_eq!(config.server_tls.fingerprint(), before);
+        assert_eq!(
+            config.server_tls.mode(),
+            crate::txn_tls::SslMode::VerifyFull
+        );
+        drop(config);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -1554,10 +2419,45 @@ mod tests {
         assert!(!control.shared.registry().clients.contains_key(&id));
     }
 
+    #[test]
+    fn pending_client_counts_login_once_when_welcome_completes() {
+        let control = Control::new();
+        let client = control.register_pending_client(client_info("p0"));
+        assert_eq!(
+            control.shared.registry().clients[&client.id()].state,
+            ClientState::Waiting
+        );
+        assert!(!control.shared.registry().stats.contains_key("p0"));
+
+        client.mark_login_complete();
+        client.mark_login_complete();
+
+        let registry = control.shared.registry();
+        assert_eq!(registry.clients[&client.id()].state, ClientState::Idle);
+        assert_eq!(registry.stats["p0"].client_logins, 1);
+    }
+
+    #[tokio::test]
+    async fn kill_signals_pending_login_without_counting_a_client_login() {
+        let control = Control::new();
+        let mut client = control.register_pending_client(client_info("p0"));
+        let id = client.id();
+
+        assert_eq!(control.kill_clients(Some("p0")), vec![id]);
+        timeout(Duration::from_secs(1), client.cancelled())
+            .await
+            .expect("KILL should signal a pending login");
+        drop(client);
+
+        let registry = control.shared.registry();
+        assert!(!registry.clients.contains_key(&id));
+        assert!(!registry.stats.contains_key("p0"));
+    }
+
     #[tokio::test]
     async fn paused_database_blocks_checkout_until_resumed() {
         let control = Control::new();
-        control.modify_gate(|gate| gate.paused.insert("p3x".to_owned()));
+        control.begin_pause(Some("p3x")).unwrap();
         assert!(
             timeout(Duration::from_millis(50), control.wait_gate("p3x"))
                 .await
@@ -1565,11 +2465,151 @@ mod tests {
         );
         assert!(control.wait_gate("p0").await.is_ok());
 
-        control.modify_gate(|gate| gate.paused.remove("p3x"));
+        control.resume(Some("p3x")).unwrap();
         timeout(Duration::from_secs(1), control.wait_gate("p3x"))
             .await
             .expect("resumed database should admit checkout")
             .unwrap();
+    }
+
+    #[tokio::test]
+    async fn killed_client_is_signalled_and_removed_from_the_target_snapshot() {
+        let control = Control::new();
+        let _admin = control.register_client(client_info(ADMIN_DATABASE));
+        let mut client = control.register_client(client_info("p0"));
+        let id = client.id();
+        let victims = control.kill_clients(None);
+
+        assert_eq!(victims, vec![id]);
+        timeout(Duration::from_secs(1), client.cancelled())
+            .await
+            .expect("KILL should signal the selected client");
+        drop(client);
+        control.wait_clients_removed(&victims).await;
+        assert!(!control.kill_client(id));
+    }
+
+    #[test]
+    fn client_admission_is_limited_until_the_guard_drops() {
+        let control = Control::new();
+        let first = control.try_admit_client(1).expect("first slot should fit");
+        assert!(control.try_admit_client(1).is_none());
+        drop(first);
+        assert!(control.try_admit_client(1).is_some());
+    }
+
+    #[test]
+    fn database_disable_only_changes_new_login_admission() {
+        let control = Control::new();
+        assert!(!control.database_disabled("p0"));
+        control.disable_database("p0");
+        assert!(control.database_disabled("p0"));
+        control.enable_database("p0");
+        assert!(!control.database_disabled("p0"));
+    }
+
+    #[tokio::test]
+    async fn kill_cannot_start_during_a_global_pause() {
+        let control = Control::new();
+        control.begin_pause(None).unwrap();
+        assert_eq!(
+            control.begin_kill(Some("p0")),
+            Err("already paused".to_owned())
+        );
+        control.resume(None).unwrap();
+        control.begin_kill(Some("p0")).unwrap();
+        assert!(
+            timeout(Duration::from_millis(50), control.wait_gate("p0"))
+                .await
+                .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn killed_database_waits_for_resume_before_new_checkout() {
+        let control = Control::new();
+        control.begin_kill(Some("p0")).unwrap();
+        let waiting_control = control.clone();
+        let waiting = tokio::spawn(async move { waiting_control.wait_gate("p0").await });
+
+        tokio::task::yield_now().await;
+        assert!(!waiting.is_finished());
+        control.resume(Some("p0")).unwrap();
+        timeout(Duration::from_secs(1), waiting)
+            .await
+            .expect("RESUME should wake the checkout")
+            .expect("checkout wait should finish cleanly")
+            .expect("RESUME should allow checkout");
+    }
+
+    #[test]
+    fn kill_all_pauses_each_database_until_each_resume() {
+        let control = Control::new();
+        control
+            .begin_kill_all(&["p0".to_owned(), "p1".to_owned()])
+            .unwrap();
+
+        assert!(control.gate().is_paused("p0"));
+        assert!(control.gate().is_paused("p1"));
+        assert!(!control.gate().paused_all);
+        assert_eq!(control.resume(None), Err("pooler is not paused".to_owned()));
+        control.resume(Some("p0")).unwrap();
+        assert!(!control.gate().is_paused("p0"));
+        assert!(control.gate().is_paused("p1"));
+    }
+
+    #[test]
+    fn show_servers_reports_postgres_backend_pid() {
+        let control = Control::new();
+        let server = control.register_server(server_info("p0"));
+        server.set_remote_pid(4123);
+
+        let table = control.server_table();
+        assert_eq!(table.rows[0][16].as_deref(), Some("4123"));
+    }
+
+    #[test]
+    fn cancel_keys_use_atomic_registration_and_pointer_checked_removal() {
+        let control = Control::new();
+        let key = CancelKey {
+            process_id: 10,
+            secret_key: 20,
+        };
+        let binding = Arc::new(CancelBinding::new());
+        let other = Arc::new(CancelBinding::new());
+
+        assert!(control.register_cancel_key(key, Arc::clone(&binding)));
+        assert!(!control.register_cancel_key(key, Arc::clone(&other)));
+        assert!(Arc::ptr_eq(
+            &control.lookup_cancel_key(key).unwrap(),
+            &binding
+        ));
+
+        control.unregister_cancel_key(key, &other);
+        assert!(control.lookup_cancel_key(key).is_some());
+        control.unregister_cancel_key(key, &binding);
+        assert!(control.lookup_cancel_key(key).is_none());
+    }
+
+    #[tokio::test]
+    async fn wait_close_tracks_only_server_slots_marked_before_the_wait() {
+        let control = Control::new();
+        let mut old_info = server_info("p0");
+        let old_generation = Arc::new(AtomicBool::new(false));
+        old_info.close_needed = Arc::clone(&old_generation);
+        let old = control.register_server(old_info);
+        old_generation.store(true, Ordering::Relaxed);
+        let _new = control.register_server(server_info("p0"));
+        let waiting_control = control.clone();
+        let waiting = tokio::spawn(async move { waiting_control.wait_close(Some("p0")).await });
+        tokio::task::yield_now().await;
+        assert!(!waiting.is_finished());
+        drop(old);
+
+        timeout(Duration::from_secs(1), waiting)
+            .await
+            .expect("new server slots must not extend WAIT_CLOSE")
+            .expect("WAIT_CLOSE task should finish cleanly");
     }
 
     #[tokio::test]
@@ -1596,28 +2636,73 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn pause_waits_for_active_servers_of_that_database_only() {
+    async fn shutdown_complete_observes_escalation_to_immediate() {
+        let control = Control::new();
+        let _client = control.register_client(client_info("p0"));
+        control.begin_shutdown(ShutdownMode::WaitForClients);
+
+        let waiting_control = control.clone();
+        let waiting = tokio::spawn(async move { waiting_control.shutdown_complete().await });
+        tokio::task::yield_now().await;
+        control.begin_shutdown(ShutdownMode::Immediate);
+
+        assert_eq!(
+            timeout(Duration::from_secs(1), waiting)
+                .await
+                .expect("Immediate escalation should wake shutdown wait")
+                .unwrap(),
+            ShutdownMode::Immediate
+        );
+    }
+
+    #[tokio::test]
+    async fn wait_for_clients_allows_existing_checkout_until_shutdown_escalates() {
+        let control = Control::new();
+        control.begin_shutdown(ShutdownMode::WaitForClients);
+        let waiting_control = control.clone();
+        let waiting = tokio::spawn(async move { waiting_control.shutdown_refuses_work().await });
+        tokio::task::yield_now().await;
+        assert!(!waiting.is_finished());
+
+        control.begin_shutdown(ShutdownMode::WaitForServers);
+        assert_eq!(
+            timeout(Duration::from_secs(1), waiting)
+                .await
+                .expect("shutdown refusal should wake checkout")
+                .expect("shutdown future should complete cleanly"),
+            ShutdownMode::WaitForServers
+        );
+    }
+
+    #[tokio::test]
+    async fn pause_waits_for_all_server_slots_of_that_database_only() {
         let control = Control::new();
         let busy = control.register_server(server_info("p0"));
-        let other = control.register_server(server_info("p1"));
+        let _other = control.register_server(server_info("p1"));
         busy.set_state(ServerState::Active);
-        other.set_state(ServerState::Active);
+        let waiting_control = control.clone();
+        let waiting = tokio::spawn(async move {
+            waiting_control.wait_servers_closed(Some("p0")).await;
+        });
 
+        tokio::task::yield_now().await;
         assert!(
-            timeout(
-                Duration::from_millis(50),
-                control.wait_servers_idle(Some("p0"))
-            )
-            .await
-            .is_err()
+            !waiting.is_finished(),
+            "p0 server slot should keep PAUSE waiting"
         );
-        busy.set_state(ServerState::Idle);
-        timeout(
-            Duration::from_secs(1),
-            control.wait_servers_idle(Some("p0")),
-        )
-        .await
-        .expect("p0 has no active servers");
+        drop(busy);
+        timeout(Duration::from_secs(1), waiting)
+            .await
+            .expect("p0 server closure should finish PAUSE")
+            .expect("PAUSE wait should finish cleanly");
+        assert!(
+            control
+                .shared
+                .registry()
+                .servers
+                .values()
+                .any(|server| server.info.database == "p1")
+        );
     }
 
     #[test]

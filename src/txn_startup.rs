@@ -8,7 +8,11 @@
 use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::io;
+use std::net::IpAddr;
+use std::net::SocketAddr;
+use std::path::PathBuf;
 use std::sync::OnceLock;
+#[cfg(test)]
 use std::time::Duration;
 
 use base64::Engine as _;
@@ -18,13 +22,20 @@ use hmac::{Hmac, Mac};
 use md5::{Digest as _, Md5};
 use sha2::{Digest as _, Sha256};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadHalf, WriteHalf};
-use tokio::net::{TcpStream, UnixStream};
+use tokio::net::UnixStream;
+#[cfg(test)]
 use tokio::time::timeout;
 
-use crate::protocol::{FrameReader, MAX_STARTUP_PACKET, frame, frame_body, frame_kind};
+use crate::protocol::{
+    FrameReader, MAX_STARTUP_PACKET, frame, frame_body, frame_kind, parameter_status,
+};
 use crate::transaction::BoxStream;
-use crate::txn_config::{Level, Route, TxnConfig, log};
+use crate::txn_cancel::CancelKey;
+use crate::txn_config::{BackendHost, Level, Route, TargetSessionAttrs, TxnConfig, log};
 use crate::txn_params::Tracking;
+
+#[cfg(test)]
+use crate::txn_config::LoadBalanceHosts;
 
 const PROTOCOL_3_0: u32 = 196_608;
 const SSL_REQUEST: u32 = 80_877_103;
@@ -38,8 +49,6 @@ const SCRAM_MECHANISM: &str = "SCRAM-SHA-256";
 const SCRAM_PREFIX: &str = "SCRAM-SHA-256$";
 const SCRAM_ITERATIONS: u32 = 4096;
 const MAX_SCRAM_ITERATIONS: u32 = 1_000_000;
-const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
-const STARTUP_TIMEOUT: Duration = Duration::from_secs(15);
 
 const AUTH_OK: u32 = 0;
 const AUTH_CLEARTEXT: u32 = 3;
@@ -54,6 +63,9 @@ const SQLSTATE_UNABLE_TO_CONNECT: &str = "08001";
 const SQLSTATE_INVALID_PASSWORD: &str = "28P01";
 const SQLSTATE_INVALID_AUTHORIZATION: &str = "28000";
 const SQLSTATE_FEATURE_NOT_SUPPORTED: &str = "0A000";
+const SQLSTATE_CANNOT_CONNECT_NOW: &str = "57P03";
+const TARGET_SESSION_ATTRS_FAILURE: &str = "server does not satisfy target_session_attrs";
+const SERVER_DNS_LOOKUP_FAILURE: &str = "server DNS lookup failed";
 
 /// Startup settings that the client sent, after parsing.
 #[derive(Debug)]
@@ -68,12 +80,47 @@ pub struct Login {
     passthrough: OnceLock<Passthrough>,
 }
 
+/// The first packet on a PostgreSQL connection is either a login or a
+/// CancelRequest that must be routed to an active frontend session.
+pub enum Startup {
+    Login(Box<Login>),
+    Cancel(CancelKey),
+}
+
+/// The selected backend, including the concrete address used for cancellation
+/// and the configured hostname used for TLS certificate verification.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum BackendEndpoint {
+    Tcp {
+        address: SocketAddr,
+        tls_server_name: String,
+    },
+    Unix {
+        path: PathBuf,
+    },
+}
+
+/// PostgreSQL's backend key for cancel requests.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct BackendKeyData {
+    pub process_id: u32,
+    pub secret_key: u32,
+}
+
 /// A PostgreSQL connection after startup. `welcome` holds the frames that the
 /// pool replays to clients: `R0`, the server's `S` frames, and `Z`.
 pub struct BackendSocket {
     pub reader: FrameReader<ReadHalf<BoxStream>>,
     pub writer: WriteHalf<BoxStream>,
     pub welcome: Vec<Bytes>,
+    pub endpoint: BackendEndpoint,
+    pub backend_key: BackendKeyData,
+    pub local_addr: Option<SocketAddr>,
+}
+
+struct BackendStartup {
+    welcome: Vec<Bytes>,
+    backend_key: BackendKeyData,
 }
 
 /// A login failure that carries the SQLSTATE and text the client should see.
@@ -194,9 +241,42 @@ pub fn clone_login_error(error: &io::Error) -> Option<io::Error> {
         .map(io::Error::other)
 }
 
+/// Returns whether a backend login failed the route's target-session policy.
+pub fn is_target_session_attrs_failure(error: &io::Error) -> bool {
+    error
+        .get_ref()
+        .and_then(|inner| inner.downcast_ref::<LoginError>())
+        .is_some_and(|login| login.message == TARGET_SESSION_ATTRS_FAILURE)
+}
+
+/// Returns whether PostgreSQL sent an ErrorResponse during backend startup.
+pub fn has_backend_error_response(error: &io::Error) -> bool {
+    error
+        .get_ref()
+        .and_then(|inner| inner.downcast_ref::<LoginError>())
+        .is_some_and(|login| login.server_frame.is_some())
+}
+
+/// Returns whether a server startup error can be retried on another host.
+pub fn is_retryable_backend_login_failure(error: &io::Error) -> bool {
+    error
+        .get_ref()
+        .and_then(|inner| inner.downcast_ref::<LoginError>())
+        .is_none_or(|login| {
+            login.server_frame.is_none() || login.sqlstate == SQLSTATE_CANNOT_CONNECT_NOW
+        })
+}
+
+fn dns_lookup_failure(error: io::Error) -> io::Error {
+    io::Error::new(
+        error.kind(),
+        format!("{SERVER_DNS_LOOKUP_FAILURE}: {error}"),
+    )
+}
+
 /// Reads the client's startup packet. Answers SSL and GSS encryption requests
 /// with `N`, because this pooler does not terminate TLS or GSSAPI.
-pub async fn read_login(stream: &mut BoxStream) -> io::Result<Login> {
+pub async fn read_startup(stream: &mut BoxStream) -> io::Result<Startup> {
     let mut encryption_requested = false;
     loop {
         let packet = read_startup_packet(stream).await?;
@@ -215,11 +295,11 @@ pub async fn read_login(stream: &mut BoxStream) -> io::Result<Login> {
                 if packet.len() != 12 {
                     return protocol_error("invalid PostgreSQL cancel request length");
                 }
-                return Err(io::Error::other(LoginError {
-                    sqlstate: SQLSTATE_PROTOCOL.to_owned(),
-                    message: "cancel requests are not supported on this port".to_owned(),
-                    server_frame: None,
-                    silent: true,
+                let process_id = u32::from_be_bytes(packet[4..8].try_into().unwrap());
+                let secret_key = u32::from_be_bytes(packet[8..12].try_into().unwrap());
+                return Ok(Startup::Cancel(CancelKey {
+                    process_id,
+                    secret_key,
                 }));
             }
             _ => {}
@@ -249,13 +329,28 @@ pub async fn read_login(stream: &mut BoxStream) -> io::Result<Login> {
             .database
             .filter(|database| !database.is_empty())
             .unwrap_or_else(|| user.clone());
-        return Ok(Login {
+        return Ok(Startup::Login(Box::new(Login {
             user,
             database,
             params: fields.params,
             option_params: fields.option_params,
             passthrough: OnceLock::new(),
-        });
+        })));
+    }
+}
+
+/// Reads a normal frontend login. This helper remains useful in startup tests
+/// and rejects cancellation packets that do not go through the runtime router.
+#[cfg(test)]
+pub async fn read_login(stream: &mut BoxStream) -> io::Result<Login> {
+    match read_startup(stream).await? {
+        Startup::Login(login) => Ok(*login),
+        Startup::Cancel(_) => Err(io::Error::other(LoginError {
+            sqlstate: SQLSTATE_PROTOCOL.to_owned(),
+            message: "cancel requests are not supported on this port".to_owned(),
+            server_frame: None,
+            silent: true,
+        })),
     }
 }
 
@@ -529,6 +624,7 @@ fn validate_parameters(login: &Login, tracking: &Tracking) -> io::Result<()> {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum AuthType {
+    Hba,
     Trust,
     Plain,
     Md5,
@@ -542,6 +638,7 @@ fn auth_type(config: &TxnConfig) -> io::Result<AuthType> {
         .map(String::as_str)
         .unwrap_or(DEFAULT_AUTH_TYPE);
     match value {
+        "hba" => Ok(AuthType::Hba),
         "trust" => Ok(AuthType::Trust),
         "plain" => Ok(AuthType::Plain),
         "md5" => Ok(AuthType::Md5),
@@ -560,6 +657,7 @@ pub async fn authenticate(
     login: &Login,
     config: &TxnConfig,
     local_peer: Option<u32>,
+    remote_ip: Option<IpAddr>,
 ) -> io::Result<()> {
     let tracking = startup_tracking(config)?;
     validate_parameters(login, &tracking)?;
@@ -581,6 +679,25 @@ pub async fn authenticate(
         );
     }
     match auth_type(config)? {
+        AuthType::Hba => {
+            if !config.local_trust_allowed(&login.database, &login.user, remote_ip) {
+                let host = remote_ip.map_or_else(|| "local".to_owned(), |ip| ip.to_string());
+                return reject(
+                    SQLSTATE_INVALID_AUTHORIZATION,
+                    format!(
+                        "no pg_hba.conf entry for host \"{host}\", user \"{}\", database \"{}\", no encryption",
+                        login.user, login.database
+                    ),
+                );
+            }
+            match stored {
+                Some(_) => Ok(()),
+                None => reject(
+                    SQLSTATE_INVALID_AUTHORIZATION,
+                    "\"trust\" authentication failed",
+                ),
+            }
+        }
         AuthType::Trust => match stored {
             Some(_) => Ok(()),
             None => reject(
@@ -1056,51 +1173,100 @@ struct ScramClient {
 }
 
 /// Opens a PostgreSQL connection and completes its startup.
-pub async fn connect(route: &Route, login: &Login) -> io::Result<BackendSocket> {
-    let stream = match timeout(CONNECT_TIMEOUT, open_backend(route)).await {
-        Ok(Ok(stream)) => stream,
-        Ok(Err(error)) => {
-            return reject(
-                SQLSTATE_UNABLE_TO_CONNECT,
-                format!("could not connect to server: {error}"),
-            );
-        }
-        Err(_) => return reject(SQLSTATE_UNABLE_TO_CONNECT, "timed out connecting to server"),
+pub async fn connect(route: &Route, login: &Login, host_index: usize) -> io::Result<BackendSocket> {
+    let Some(host) = route.hosts.get(host_index) else {
+        return reject(
+            SQLSTATE_UNABLE_TO_CONNECT,
+            format!("backend host index {host_index} is out of range"),
+        );
     };
+    let (stream, endpoint, local_addr) = open_backend(host, route).await.map_err(|error| {
+        login_error(
+            SQLSTATE_UNABLE_TO_CONNECT,
+            format!("connect failed: {error}"),
+        )
+    })?;
 
     let (read_half, mut writer) = tokio::io::split(stream);
     let mut reader = FrameReader::new(read_half);
-    let welcome = match timeout(
-        STARTUP_TIMEOUT,
-        backend_startup(&mut reader, &mut writer, route, login),
-    )
-    .await
-    {
-        Ok(result) => result.map_err(backend_failure)?,
-        Err(_) => {
-            return reject(
-                SQLSTATE_CONNECTION_FAILURE,
-                "timed out waiting for PostgreSQL startup",
-            );
-        }
-    };
+    let startup = backend_startup(&mut reader, &mut writer, route, login)
+        .await
+        .map_err(backend_failure)?;
+    if !target_session_attrs_matches(route.target_session_attrs, &startup.welcome) {
+        return reject(SQLSTATE_UNABLE_TO_CONNECT, TARGET_SESSION_ATTRS_FAILURE);
+    }
     Ok(BackendSocket {
         reader,
         writer,
-        welcome,
+        welcome: startup.welcome,
+        endpoint,
+        backend_key: startup.backend_key,
+        local_addr,
     })
 }
 
-async fn open_backend(route: &Route) -> io::Result<BoxStream> {
-    if route.host.starts_with('/') {
-        let path = format!("{}/.s.PGSQL.{}", route.host, route.port);
-        let stream: BoxStream = Box::new(UnixStream::connect(path).await?);
-        return Ok(stream);
+async fn open_backend(
+    host: &BackendHost,
+    route: &Route,
+) -> io::Result<(BoxStream, BackendEndpoint, Option<SocketAddr>)> {
+    if host.host.starts_with('/') {
+        let path = PathBuf::from(format!("{}/.s.PGSQL.{}", host.host, host.port));
+        let stream: BoxStream = Box::new(UnixStream::connect(&path).await?);
+        return Ok((stream, BackendEndpoint::Unix { path }, None));
     }
-    let stream = TcpStream::connect((route.host.as_str(), route.port)).await?;
-    stream.set_nodelay(true)?;
-    let stream: BoxStream = Box::new(stream);
-    Ok(stream)
+
+    let addresses = tokio::net::lookup_host((host.host.as_str(), host.port))
+        .await
+        .map_err(dns_lookup_failure)?;
+    let mut last_error = None;
+    for address in addresses {
+        match crate::txn_tls::connect_tcp(address, &host.host, route).await {
+            Ok((stream, peer_address, local_addr)) => {
+                return Ok((
+                    stream,
+                    BackendEndpoint::Tcp {
+                        address: peer_address,
+                        tls_server_name: host.host.clone(),
+                    },
+                    Some(local_addr),
+                ));
+            }
+            Err(error) => last_error = Some(error),
+        }
+    }
+    Err(last_error.unwrap_or_else(|| {
+        dns_lookup_failure(io::Error::new(
+            io::ErrorKind::NotFound,
+            format!("backend host {} resolved to no addresses", host.host),
+        ))
+    }))
+}
+
+fn target_session_attrs_matches(attrs: TargetSessionAttrs, welcome: &[Bytes]) -> bool {
+    fn status<'a>(welcome: &'a [Bytes], name: &[u8]) -> Option<&'a [u8]> {
+        welcome.iter().rev().find_map(|message| {
+            let (parameter, value) = parameter_status(message)?;
+            parameter.eq_ignore_ascii_case(name).then_some(value)
+        })
+    }
+
+    fn boolean_status(welcome: &[Bytes], name: &[u8]) -> Option<bool> {
+        match status(welcome, name)? {
+            b"on" => Some(true),
+            b"off" => Some(false),
+            _ => None,
+        }
+    }
+
+    let hot_standby = boolean_status(welcome, b"in_hot_standby");
+    let read_only = boolean_status(welcome, b"default_transaction_read_only");
+    match attrs {
+        TargetSessionAttrs::Any => true,
+        TargetSessionAttrs::ReadWrite => hot_standby == Some(false) && read_only == Some(false),
+        TargetSessionAttrs::ReadOnly => hot_standby == Some(true) || read_only == Some(true),
+        TargetSessionAttrs::Primary => hot_standby == Some(false),
+        TargetSessionAttrs::Standby => hot_standby == Some(true),
+    }
 }
 
 /// Wraps an unexpected failure as a connection error the client can see.
@@ -1123,7 +1289,7 @@ async fn backend_startup<R, W>(
     writer: &mut W,
     route: &Route,
     login: &Login,
-) -> io::Result<Vec<Bytes>>
+) -> io::Result<BackendStartup>
 where
     R: AsyncRead + Unpin,
     W: AsyncWrite + Unpin,
@@ -1133,6 +1299,7 @@ where
 
     let mut welcome = Vec::new();
     let mut authenticated = false;
+    let mut backend_key = None;
     let mut scram: Option<ScramClient> = None;
     loop {
         let Some(message) = reader.read_frame().await? else {
@@ -1248,7 +1415,23 @@ where
                 }
             }
             b'S' => welcome.push(message),
-            b'K' | b'N' => {}
+            b'K' => {
+                if !authenticated {
+                    return protocol_error("BackendKeyData arrived before AuthenticationOk");
+                }
+                if backend_key.is_some() {
+                    return protocol_error("duplicate BackendKeyData from PostgreSQL");
+                }
+                let body = frame_body(&message);
+                if body.len() != 8 {
+                    return protocol_error("malformed BackendKeyData from PostgreSQL");
+                }
+                backend_key = Some(BackendKeyData {
+                    process_id: u32::from_be_bytes(body[..4].try_into().unwrap()),
+                    secret_key: u32::from_be_bytes(body[4..].try_into().unwrap()),
+                });
+            }
+            b'N' => {}
             b'Z' => {
                 if frame_body(&message) != b"I" {
                     return protocol_error("PostgreSQL is not idle after startup");
@@ -1258,7 +1441,13 @@ where
                 } else {
                     welcome.push(message);
                 }
-                return Ok(welcome);
+                let Some(backend_key) = backend_key else {
+                    return protocol_error("PostgreSQL omitted BackendKeyData during startup");
+                };
+                return Ok(BackendStartup {
+                    welcome,
+                    backend_key,
+                });
             }
             b'E' => return Err(server_error(message)),
             other => {
@@ -1557,7 +1746,6 @@ fn status_frame(name: &str, value: &str) -> Bytes {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::protocol::parameter_status;
 
     const RFC_PASSWORD: &[u8] = b"pencil";
     const RFC_SALT: &str = "W22ZaJ0SNY7soEsUEjb6gQ==";
@@ -1567,6 +1755,58 @@ mod tests {
     const RFC_WITHOUT_PROOF: &str = "c=biws,r=rOprNGfwEbeRWgbNEkqO%hvYDpWUa2RaTCAfuxFIlj)hNlF$k0";
     const RFC_PROOF: &str = "dHzbZapWIk4jUhN+Ute9ytag9zjfMHgsqmmiz7AndVQ=";
     const RFC_SERVER_SIGNATURE: &str = "6rriTRBi23WpRR/wtup+mMhUZUn/dB5nLTJRsjl95G4=";
+
+    #[test]
+    fn target_attrs_failure_has_a_typed_marker() {
+        let error = login_error(SQLSTATE_UNABLE_TO_CONNECT, TARGET_SESSION_ATTRS_FAILURE);
+        let other_error = login_error(SQLSTATE_UNABLE_TO_CONNECT, "connect failed");
+
+        assert!(is_target_session_attrs_failure(&error));
+        assert!(!is_target_session_attrs_failure(&other_error));
+    }
+
+    #[test]
+    fn backend_login_retry_only_retries_connectable_server_errors() {
+        fn backend_error(sqlstate: &str) -> io::Error {
+            io::Error::other(LoginError {
+                sqlstate: sqlstate.to_owned(),
+                message: "backend rejected startup".to_owned(),
+                server_frame: Some(frame(b'E', b"backend error").unwrap()),
+                silent: false,
+            })
+        }
+
+        let local_failure = login_error(SQLSTATE_UNABLE_TO_CONNECT, "connect failed");
+        let hba_failure = backend_error(SQLSTATE_INVALID_AUTHORIZATION);
+
+        assert!(is_retryable_backend_login_failure(&local_failure));
+        assert!(is_retryable_backend_login_failure(&io::Error::new(
+            io::ErrorKind::ConnectionRefused,
+            "connect failed",
+        )));
+        assert!(is_retryable_backend_login_failure(&backend_error(
+            SQLSTATE_CANNOT_CONNECT_NOW
+        )));
+        assert!(!is_retryable_backend_login_failure(&backend_error(
+            SQLSTATE_INVALID_PASSWORD
+        )));
+        assert!(!is_retryable_backend_login_failure(&hba_failure));
+        assert!(has_backend_error_response(&hba_failure));
+        assert!(!has_backend_error_response(&local_failure));
+    }
+
+    #[test]
+    fn dns_lookup_failure_has_a_stable_marker() {
+        let error = dns_lookup_failure(io::Error::new(
+            io::ErrorKind::NotFound,
+            "name does not resolve",
+        ));
+
+        assert_eq!(
+            error.to_string(),
+            "server DNS lookup failed: name does not resolve"
+        );
+    }
 
     #[test]
     fn scram_client_matches_rfc_7677_vector() {
@@ -1853,6 +2093,77 @@ mod tests {
         }
     }
 
+    #[test]
+    fn target_session_attrs_match_reported_primary_and_standby_state() {
+        let read_only_primary = [
+            status_frame("in_hot_standby", "off"),
+            status_frame("default_transaction_read_only", "on"),
+        ];
+        assert!(target_session_attrs_matches(
+            TargetSessionAttrs::Any,
+            &read_only_primary
+        ));
+        assert!(target_session_attrs_matches(
+            TargetSessionAttrs::ReadOnly,
+            &read_only_primary
+        ));
+        assert!(target_session_attrs_matches(
+            TargetSessionAttrs::Primary,
+            &read_only_primary
+        ));
+        assert!(!target_session_attrs_matches(
+            TargetSessionAttrs::ReadWrite,
+            &read_only_primary
+        ));
+        assert!(!target_session_attrs_matches(
+            TargetSessionAttrs::Standby,
+            &read_only_primary
+        ));
+
+        let writable_standby = [
+            status_frame("in_hot_standby", "on"),
+            status_frame("default_transaction_read_only", "off"),
+        ];
+        assert!(target_session_attrs_matches(
+            TargetSessionAttrs::ReadOnly,
+            &writable_standby
+        ));
+        assert!(target_session_attrs_matches(
+            TargetSessionAttrs::Standby,
+            &writable_standby
+        ));
+        assert!(!target_session_attrs_matches(
+            TargetSessionAttrs::Primary,
+            &writable_standby
+        ));
+        assert!(!target_session_attrs_matches(
+            TargetSessionAttrs::ReadWrite,
+            &writable_standby
+        ));
+    }
+
+    #[test]
+    fn target_session_attrs_reject_missing_or_unknown_status_values() {
+        assert!(target_session_attrs_matches(TargetSessionAttrs::Any, &[]));
+        assert!(!target_session_attrs_matches(
+            TargetSessionAttrs::Primary,
+            &[]
+        ));
+        assert!(!target_session_attrs_matches(
+            TargetSessionAttrs::ReadWrite,
+            &[]
+        ));
+
+        let unknown_status = [
+            status_frame("in_hot_standby", "unknown"),
+            status_frame("default_transaction_read_only", "off"),
+        ];
+        assert!(!target_session_attrs_matches(
+            TargetSessionAttrs::ReadOnly,
+            &unknown_status
+        ));
+    }
+
     async fn read_login_with_replication(value: &str) -> io::Result<Login> {
         use tokio::io::AsyncWriteExt as _;
         use tokio::io::duplex;
@@ -1878,8 +2189,9 @@ mod tests {
         use tokio::net::TcpListener;
 
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let port = listener.local_addr().unwrap().port();
-        let query = "SET enable_seqscan=off; SET enable_nestloop=off";
+        let address = listener.local_addr().unwrap();
+        let port = address.port();
+        let query = "SET default_transaction_read_only=on";
         let peer = tokio::spawn(async move {
             let (mut stream, _) = listener.accept().await.unwrap();
             let mut length = [0; 4];
@@ -1895,6 +2207,11 @@ mod tests {
             startup.extend_from_slice(&status_frame("DateStyle", "PostgreSQL, DMY"));
             startup.extend_from_slice(&status_frame("TimeZone", "Europe/Amsterdam"));
             startup.extend_from_slice(&status_frame("application_name", "route-app"));
+            startup.extend_from_slice(&status_frame("in_hot_standby", "off"));
+            startup.extend_from_slice(&status_frame("default_transaction_read_only", "off"));
+            let mut backend_key = 123_u32.to_be_bytes().to_vec();
+            backend_key.extend_from_slice(&456_u32.to_be_bytes());
+            startup.extend_from_slice(&frame(b'K', &backend_key).unwrap());
             startup.extend_from_slice(&frame(b'Z', b"I").unwrap());
             stream.write_all(&startup).await.unwrap();
 
@@ -1912,6 +2229,7 @@ mod tests {
 
             if query.is_some() {
                 let mut result = Vec::from(frame(b'C', b"SET\0").unwrap());
+                result.extend_from_slice(&status_frame("default_transaction_read_only", "on"));
                 result.extend_from_slice(&status_frame("TimeZone", "Europe/Rome"));
                 result.extend_from_slice(&frame(b'Z', b"I").unwrap());
                 stream.write_all(&result).await.unwrap();
@@ -1926,8 +2244,19 @@ mod tests {
             user: "backend_user".to_owned(),
             password: None,
             port,
+            hosts: vec![BackendHost {
+                host: "127.0.0.1".to_owned(),
+                port,
+            }],
+            load_balance_hosts: LoadBalanceHosts::RoundRobin,
+            target_session_attrs: TargetSessionAttrs::ReadOnly,
             pool_size: 1,
             server_login_retry: Duration::from_secs(15),
+            server_tls: crate::txn_tls::ServerTlsConfig::load(&HashMap::from([(
+                "server_tls_sslmode".to_owned(),
+                "disable".to_owned(),
+            )]))
+            .unwrap(),
             options: HashMap::from([
                 ("client_encoding".to_owned(), "SQL_ASCII".to_owned()),
                 ("application_name".to_owned(), "route-app".to_owned()),
@@ -1944,7 +2273,7 @@ mod tests {
             passthrough: OnceLock::new(),
         };
 
-        let backend = connect(&route, &login).await.unwrap();
+        let backend = connect(&route, &login, 0).await.unwrap();
         let (fields, query_message) = peer.await.unwrap();
 
         assert_eq!(fields.user.as_deref(), Some("backend_user"));
@@ -1965,6 +2294,22 @@ mod tests {
             fields.params.get("timezone").map(String::as_str),
             Some("Europe/Amsterdam")
         );
+        assert_eq!(backend.backend_key.process_id, 123);
+        assert_eq!(backend.backend_key.secret_key, 456);
+        assert_eq!(
+            backend.endpoint,
+            BackendEndpoint::Tcp {
+                address,
+                tls_server_name: "127.0.0.1".to_owned(),
+            }
+        );
+        assert_eq!(backend.local_addr.unwrap().ip(), address.ip());
+        assert!(
+            backend
+                .welcome
+                .iter()
+                .all(|message| frame_kind(message) != b'K')
+        );
         let (kind, query_body) = query_message.expect("connect_query must run after startup");
         assert_eq!(kind, b'Q');
         assert_eq!(query_body, nul_terminated(query));
@@ -1972,5 +2317,25 @@ mod tests {
         let tracking = Tracking::from_options(&HashMap::new()).unwrap();
         let welcome = crate::txn_params::Welcome::from_frames(&tracking, &backend.welcome);
         assert_eq!(welcome.vars().get("TimeZone"), Some(&b"Europe/Rome"[..]));
+    }
+
+    #[tokio::test]
+    async fn read_startup_returns_cancel_key_from_cancel_request() {
+        let (mut client, server) = tokio::io::duplex(64);
+        let mut server: BoxStream = Box::new(server);
+        let reader = tokio::spawn(async move { read_startup(&mut server).await });
+        let mut packet = Vec::from(16_u32.to_be_bytes());
+        packet.extend_from_slice(&CANCEL_REQUEST.to_be_bytes());
+        packet.extend_from_slice(&0x1234_5678_u32.to_be_bytes());
+        packet.extend_from_slice(&0x9abc_def0_u32.to_be_bytes());
+        client.write_all(&packet).await.unwrap();
+
+        assert!(matches!(
+            reader.await.unwrap().unwrap(),
+            Startup::Cancel(crate::txn_cancel::CancelKey {
+                process_id: 0x1234_5678,
+                secret_key: 0x9abc_def0,
+            })
+        ));
     }
 }

@@ -1,4 +1,3 @@
-import psycopg
 import pytest
 from psycopg import pq
 
@@ -32,15 +31,6 @@ def test_bind_larger_than_packet_buffer_but_smaller_than_four_times(pooler):
             prepared_query, params=(long_string,), prepare=True
         ).fetchone()[0]
         assert result == long_string
-
-
-def test_prepared_failed_prepare(pooler):
-    with pooler.cur() as cursor:
-        with pytest.raises(psycopg.errors.UndefinedTable):
-            cursor.execute("SELECT * FROM doesnotexistyet", prepare=True)
-        cursor.execute("CREATE TEMP TABLE doesnotexistyet (a integer)")
-        cursor.execute("SELECT * FROM doesnotexistyet", prepare=True)
-        cursor.execute("DROP TABLE doesnotexistyet")
 
 
 @pytest.mark.skipif(

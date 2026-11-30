@@ -1,0 +1,52 @@
+# Additional local deployment coverage from PgBouncer commit
+# ac3bb6d748cefc9470c2c66e061549a59a072ce3. The existing transaction
+# selection remains in transaction_upstream_nodes.txt.
+
+# Global configuration output and generation-scoped admin controls
+test/test_admin.py::test_show_config_alpha_order
+test/test_admin.py::test_kill_db
+test/test_admin.py::test_kill_db_nonexisting
+test/test_admin.py::test_kill_all
+test/test_admin.py::test_kill_client_nonexisting
+test/test_admin.py::test_kill_client_invalid
+test/test_admin.py::test_kill_client
+
+# Database operations and pool controls
+test/test_operations.py::test_pause_resume
+test/test_operations.py::test_enable_disable
+test/test_operations.py::test_database_restart
+test/test_operations.py::test_database_change
+test/test_operations.py::test_reconnect
+
+# Signals and Unix-socket shutdown access
+test/test_misc.py::test_repeated_sigterm
+test/test_misc.py::test_shutdown_wait_for_servers
+test/test_misc.py::test_shutdown_wait_for_clients
+test/test_misc.py::test_resume_during_shutdown
+test/test_misc.py::test_sigusr2_during_shutdown
+
+# Ordered host lists and real retry behavior
+test/test_misc.py::test_host_list_dummy
+test/test_misc.py::test_host_list
+test/test_load_balance_hosts.py::test_load_balance_hosts_disable_good_first
+test/test_load_balance_hosts.py::test_load_balance_hosts_disable_bad_first
+test/test_load_balance_hosts.py::test_load_balance_hosts_reload
+
+# Frontend and backend MD5 authentication
+test/test_auth.py::test_md5_server
+test/test_auth.py::test_md5_client
+
+# Backend TLS negotiation and certificate checks
+test/test_ssl.py::test_server_ssl
+test/test_ssl.py::test_server_ssl_set_disable
+test/test_ssl.py::test_server_ssl_set_enable
+test/test_ssl.py::test_server_ssl_verify
+test/test_ssl.py::test_server_ssl_auth
+
+# Local cancel requests and overlapping-process rolling restart
+test/test_cancel.py::test_cancel
+test/test_cancel.py::test_cancel_wait
+test/test_cancel.py::test_cancel_pool_size
+test/test_cancel.py::test_cancel_race
+test/test_peering.py::test_rolling_restart_admin
+test/test_peering.py::test_rolling_restart_sigterm

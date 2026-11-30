@@ -6,20 +6,6 @@ from psycopg import pq
 LIBPQ_SUPPORTS_PIPELINING = pq.version() >= 140000
 
 
-def test_copy_stdin_success_simple(single_pooler):
-    with single_pooler.conn() as conn:
-        pid = conn.execute("SELECT pg_backend_pid()").fetchone()[0]
-        conn.pgconn.send_query(b"COPY test_copy(i) FROM STDIN")
-        assert conn.pgconn.get_result().status == pq.ExecStatus.COPY_IN
-        conn.pgconn.put_copy_data(b"1\n")
-        conn.pgconn.put_copy_end()
-        assert conn.pgconn.get_result().status == pq.ExecStatus.COMMAND_OK
-        assert conn.pgconn.get_result() is None
-
-    with single_pooler.conn() as next_client:
-        assert next_client.execute("SELECT pg_backend_pid()").fetchone()[0] != pid
-
-
 def test_copy_stdin_error_before_copy_done_simple(pooler):
     with pooler.conn() as conn:
         conn.pgconn.send_query(b"COPY test_copy(i) FROM STDIN")

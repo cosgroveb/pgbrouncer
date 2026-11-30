@@ -1,31 +1,12 @@
 use std::io;
-use std::time::Duration;
+use std::pin::Pin;
+use std::task::{Context, Poll, Waker};
 
 use bytes::{Bytes, BytesMut};
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
-use tokio::net::TcpStream;
+use tokio::io::{AsyncRead, AsyncReadExt, ReadBuf};
 
 pub const MAX_STARTUP_PACKET: usize = 64 * 1024;
 pub const MAX_FRAME_LENGTH: usize = 16 * 1024 * 1024;
-const PROTOCOL_VERSION_3: u32 = 196_608;
-const SSL_REQUEST: u32 = 80_877_103;
-const GSSENC_REQUEST: u32 = 80_877_104;
-const CANCEL_REQUEST: u32 = 80_877_102;
-
-#[derive(Clone, Debug, Default, Eq, PartialEq)]
-pub struct StartupProfile {
-    pub application_name: Option<Vec<u8>>,
-    pub client_encoding: Option<String>,
-}
-
-pub enum StartupRequest {
-    Cancel,
-    Client {
-        database: String,
-        user: String,
-        profile: StartupProfile,
-    },
-}
 
 pub struct FrameReader<R> {
     reader: R,
@@ -47,6 +28,30 @@ impl<R> FrameReader<R> {
 }
 
 impl<R: AsyncRead + Unpin> FrameReader<R> {
+    /// Checks whether the reader has buffered or immediately available input.
+    /// Any byte read from the underlying stream stays in the frame buffer.
+    pub fn poll_has_data(&mut self) -> io::Result<bool> {
+        if !self.buffer.is_empty() {
+            return Ok(true);
+        }
+
+        let mut byte = [0; 1];
+        let mut read_buffer = ReadBuf::new(&mut byte);
+        let mut context = Context::from_waker(Waker::noop());
+        match Pin::new(&mut self.reader).poll_read(&mut context, &mut read_buffer) {
+            Poll::Pending => Ok(false),
+            Poll::Ready(Ok(())) => {
+                if read_buffer.filled().is_empty() {
+                    Ok(true)
+                } else {
+                    self.buffer.extend_from_slice(read_buffer.filled());
+                    Ok(true)
+                }
+            }
+            Poll::Ready(Err(_)) => Ok(true),
+        }
+    }
+
     pub async fn read_frame(&mut self) -> io::Result<Option<Bytes>> {
         loop {
             if self.buffer.len() >= 5 {
@@ -75,152 +80,6 @@ impl<R: AsyncRead + Unpin> FrameReader<R> {
             }
         }
     }
-}
-
-pub async fn read_startup(stream: &mut TcpStream) -> io::Result<StartupRequest> {
-    loop {
-        let mut length_bytes = [0; 4];
-        stream.read_exact(&mut length_bytes).await?;
-        let length = u32::from_be_bytes(length_bytes) as usize;
-        if !(8..=MAX_STARTUP_PACKET).contains(&length) {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                format!("invalid PostgreSQL startup packet length {length}"),
-            ));
-        }
-
-        let mut packet = vec![0; length - 4];
-        stream.read_exact(&mut packet).await?;
-        let code = u32::from_be_bytes(packet[..4].try_into().unwrap());
-        match code {
-            SSL_REQUEST | GSSENC_REQUEST => {
-                if length != 8 {
-                    return invalid_startup("invalid PostgreSQL encryption probe length");
-                }
-                stream.write_all(b"N").await?;
-            }
-            CANCEL_REQUEST => {
-                if length != 16 {
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        "invalid PostgreSQL cancel request length",
-                    ));
-                }
-                return Ok(StartupRequest::Cancel);
-            }
-            PROTOCOL_VERSION_3 => return parse_startup_parameters(&packet[4..]),
-            _ => {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    format!("unsupported PostgreSQL protocol code {code}"),
-                ));
-            }
-        }
-    }
-}
-
-fn parse_startup_parameters(parameters: &[u8]) -> io::Result<StartupRequest> {
-    if !parameters.ends_with(&[0, 0]) {
-        return invalid_startup("startup parameters are not NUL terminated");
-    }
-
-    let mut fields = parameters.split(|byte| *byte == 0);
-    let mut values = std::collections::BTreeMap::new();
-    loop {
-        let Some(key) = fields.next() else {
-            return invalid_startup("startup parameters lack a terminator");
-        };
-        if key.is_empty() {
-            if fields.any(|field| !field.is_empty()) {
-                return invalid_startup("data follows the startup terminator");
-            }
-            break;
-        }
-        let Some(value) = fields.next() else {
-            return invalid_startup("startup parameter has no value");
-        };
-        let key = std::str::from_utf8(key)
-            .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "invalid parameter name"))?
-            .to_owned();
-        if values.insert(key.clone(), value.to_vec()).is_some() {
-            return invalid_startup(&format!("duplicate startup parameter {key}"));
-        }
-    }
-
-    let user = values.remove("user").unwrap_or_default();
-    if user.is_empty() {
-        return invalid_startup("startup packet requires user");
-    }
-    let user = String::from_utf8(user)
-        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "invalid user encoding"))?;
-    let database = match values.remove("database") {
-        Some(database) => String::from_utf8(database)
-            .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "invalid database encoding"))?,
-        None => user.clone(),
-    };
-    let application_name = values.remove("application_name");
-    let client_encoding = values
-        .remove("client_encoding")
-        .map(String::from_utf8)
-        .transpose()
-        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "invalid client encoding"))?;
-    if let Some(name) = values.keys().next() {
-        return invalid_startup(&format!("unsupported startup parameter {name}"));
-    }
-
-    Ok(StartupRequest::Client {
-        database,
-        user,
-        profile: StartupProfile {
-            application_name,
-            client_encoding,
-        },
-    })
-}
-
-fn invalid_startup<T>(message: &str) -> io::Result<T> {
-    Err(io::Error::new(
-        io::ErrorKind::InvalidData,
-        message.to_owned(),
-    ))
-}
-
-pub fn startup_packet(user: &str, database: &str, profile: &StartupProfile) -> io::Result<Vec<u8>> {
-    let mut parameters = Vec::new();
-    append_parameter(&mut parameters, "user", user)?;
-    append_parameter(&mut parameters, "database", database)?;
-    if let Some(value) = &profile.application_name {
-        append_parameter_bytes(&mut parameters, b"application_name", value)?;
-    }
-    if let Some(value) = &profile.client_encoding {
-        append_parameter_bytes(&mut parameters, b"client_encoding", value.as_bytes())?;
-    }
-    parameters.push(0);
-
-    let length = 4 + 4 + parameters.len();
-    let mut packet = Vec::with_capacity(length);
-    packet.extend_from_slice(&(length as u32).to_be_bytes());
-    packet.extend_from_slice(&PROTOCOL_VERSION_3.to_be_bytes());
-    packet.extend_from_slice(&parameters);
-    Ok(packet)
-}
-
-fn append_parameter(output: &mut Vec<u8>, key: &str, value: &str) -> io::Result<()> {
-    append_parameter_bytes(output, key.as_bytes(), value.as_bytes())
-}
-
-fn append_parameter_bytes(output: &mut Vec<u8>, key: &[u8], value: &[u8]) -> io::Result<()> {
-    if key.contains(&0) || value.contains(&0) {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "startup parameters cannot contain NUL bytes",
-        ));
-    }
-    output.extend_from_slice(key);
-    output.push(0);
-    output.extend_from_slice(value);
-    output.push(0);
-    Ok(())
 }
 
 pub fn frame(kind: u8, body: &[u8]) -> io::Result<Bytes> {
@@ -260,24 +119,6 @@ fn append_error_field(body: &mut Vec<u8>, kind: u8, value: &str) {
     body.push(kind);
     body.extend(value.bytes().filter(|byte| *byte != 0));
     body.push(0);
-}
-
-pub async fn write_frame<W: AsyncWrite + Unpin>(writer: &mut W, frame: &[u8]) -> io::Result<()> {
-    writer.write_all(frame).await
-}
-
-pub async fn write_frame_bounded<W: AsyncWrite + Unpin>(
-    writer: &mut W,
-    frame: &[u8],
-    limit: Duration,
-) -> io::Result<()> {
-    match tokio::time::timeout(limit, writer.write_all(frame)).await {
-        Ok(result) => result,
-        Err(_) => Err(io::Error::new(
-            io::ErrorKind::TimedOut,
-            "timed out forwarding PostgreSQL frame",
-        )),
-    }
 }
 
 pub fn parameter_status(frame: &[u8]) -> Option<(&[u8], &[u8])> {
@@ -325,63 +166,16 @@ mod tests {
     use super::*;
     use tokio::io::{AsyncWriteExt, duplex};
 
-    #[test]
-    fn startup_defaults_database_to_user() {
-        let StartupRequest::Client {
-            database,
-            user,
-            profile,
-        } = parse_startup_parameters(b"user\0alice\0\0").unwrap()
-        else {
-            panic!("startup packet was parsed as a cancel request");
-        };
+    struct ErrorReader;
 
-        assert_eq!(database, "alice");
-        assert_eq!(user, "alice");
-        assert_eq!(profile, StartupProfile::default());
-    }
-
-    #[test]
-    fn startup_requires_an_empty_final_parameter_key() {
-        assert!(parse_startup_parameters(b"user\0alice\0").is_err());
-    }
-
-    #[test]
-    fn startup_keeps_supported_profile_parameters() {
-        let StartupRequest::Client { profile, .. } = parse_startup_parameters(
-            b"user\0alice\0database\0appdb\0application_name\0worker\0client_encoding\0UTF8\0\0",
-        )
-        .unwrap() else {
-            panic!("startup packet was parsed as a cancel request");
-        };
-
-        assert_eq!(profile.application_name.as_deref(), Some(&b"worker"[..]));
-        assert_eq!(profile.client_encoding.as_deref(), Some("UTF8"));
-    }
-
-    #[test]
-    fn startup_preserves_application_name_bytes_for_client_encoding() {
-        let StartupRequest::Client { profile, .. } = parse_startup_parameters(
-            b"user\0alice\0database\0appdb\0application_name\0\xff\0client_encoding\0LATIN1\0\0",
-        )
-        .unwrap() else {
-            panic!("startup packet was parsed as a cancel request");
-        };
-
-        assert_eq!(profile.application_name, Some(vec![0xff]));
-        assert_eq!(profile.client_encoding.as_deref(), Some("LATIN1"));
-        let packet = startup_packet("alice", "appdb", &profile).unwrap();
-        assert!(
-            packet
-                .windows(b"application_name\0\xff\0".len())
-                .any(|window| window == b"application_name\0\xff\0")
-        );
-
-        let status = frame(b'S', b"application_name\0\xff\0").unwrap();
-        assert_eq!(
-            parameter_status(&status),
-            Some((&b"application_name"[..], &[0xff][..]))
-        );
+    impl AsyncRead for ErrorReader {
+        fn poll_read(
+            self: Pin<&mut Self>,
+            _context: &mut Context<'_>,
+            _buffer: &mut ReadBuf<'_>,
+        ) -> Poll<io::Result<()>> {
+            Poll::Ready(Err(io::Error::other("read failed")))
+        }
     }
 
     #[tokio::test]
@@ -403,12 +197,27 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn bounded_frame_write_times_out_when_peer_stops_reading() {
-        let (mut writer, _reader) = duplex(1);
-        let error = write_frame_bounded(&mut writer, &[b'x'; 16], Duration::from_millis(10))
-            .await
-            .unwrap_err();
+    async fn poll_has_data_only_returns_false_when_no_input_is_ready() {
+        let (mut writer, reader) = duplex(32);
+        let mut reader = FrameReader::new(reader);
+        assert!(!reader.poll_has_data().unwrap());
 
-        assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+        writer.write_all(b"x").await.unwrap();
+        assert!(reader.poll_has_data().unwrap());
+        assert!(reader.poll_has_data().unwrap());
+    }
+
+    #[tokio::test]
+    async fn poll_has_data_reports_eof_as_data() {
+        let (writer, reader) = duplex(32);
+        let mut reader = FrameReader::new(reader);
+        drop(writer);
+        assert!(reader.poll_has_data().unwrap());
+    }
+
+    #[test]
+    fn poll_has_data_reports_read_errors_as_data() {
+        let mut reader = FrameReader::new(ErrorReader);
+        assert!(reader.poll_has_data().unwrap());
     }
 }

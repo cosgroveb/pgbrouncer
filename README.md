@@ -1,140 +1,105 @@
 # pgbrouncer
 
-`pgbrouncer` accepts PostgreSQL wire protocol 3.0 clients and supports session and transaction pooling. A TOML file without `pool_mode` starts the original session runtime. A TOML file with `pool_mode = "transaction"` or a PgBouncer INI file starts the transaction runtime.
+`pgbrouncer` is a PostgreSQL transaction pooler written in Rust. The pool assigns a PostgreSQL connection to a client for each transaction. It releases that connection after the transaction ends and PostgreSQL answers all outstanding requests. An idle client stays connected to the pooler while another client uses that backend.
 
-## Run transaction pooling
+## Connect local clients to PostgreSQL
 
-Create a local PostgreSQL database named `app` and a login role named `app_user`. Configure PostgreSQL's client authentication file (`pg_hba.conf`) to trust `app_user` from `127.0.0.1`. The TOML form uses trust authentication for clients and unencrypted TCP. Transport Layer Security (TLS) is not supported by the transaction runtime.
+This example gives a local application two database names. Both point to the same PostgreSQL cluster. The `app` route selects a writable server. The `reports` route selects a standby. Replace the example hostnames and CA file with those for your cluster.
 
-Can:
+```ini
+[databases]
+app = host=pg-a.example.org,pg-b.example.org port=5432 dbname=app user=app_user target_session_attrs=read-write
+reports = host=pg-a.example.org,pg-b.example.org port=5432 dbname=app user=report_user target_session_attrs=standby
 
-- A local process that reaches the loopback listener can connect as `app_user` without a password.
-- PostgreSQL can accept connections from the pooler when `pg_hba.conf` trusts `app_user` from `127.0.0.1`.
-
-Cannot:
-
-- The pooler cannot verify a client's identity with trust authentication.
-- The runtime cannot encrypt either TCP connection.
-
-Keep the listener on loopback and use this setup only on a trusted machine.
-
-Save this configuration as `pgbrouncer.toml`:
-
-```toml
-listen = "127.0.0.1:6432"
-backend = "127.0.0.1:5432"
-database = "app"
-user = "app_user"
-pool_size = 1
-pool_mode = "transaction"
+[pgbouncer]
+listen_addr =
+listen_port = 6432
+unix_socket_dir = sockets
+unix_socket_mode = 0770
+auth_type = trust
+auth_file = userlist.txt
+server_tls_sslmode = verify-full
+server_tls_ca_file = postgres-ca.pem
+default_pool_size = 10
 ```
 
-Start the pooler in the foreground:
+Save the file as `pgbrouncer.ini`. Create the socket directory next to it. Grant directory access to the daemon and the OS users permitted to use the application. If the socket needs a specific group, set `unix_socket_group` to that group and grant the daemon permission to use it. Put each permitted PostgreSQL login name in `userlist.txt`. For a route with a fixed backend user, put that user's PostgreSQL credential in the file as well. For backend MD5 authentication, the daemon can use the role's PostgreSQL MD5 verifier. Restrict the credential file to the daemon's OS user.
 
 ```sh
-cargo run -- pgbrouncer.toml
+cargo run -- pgbrouncer.ini
 ```
 
-The `backend` value selects PostgreSQL's address. A backend connection is one physical PostgreSQL connection. `pool_size = 1` allows one backend connection for this database and user.
-
-Run this command in terminal A and again in terminal B:
+From another terminal in the same directory, connect to the application. To open the admin console with the daemon owner's implicit local access, run the second command as the same OS user that runs the daemon.
 
 ```sh
-psql -X 'host=127.0.0.1 port=6432 dbname=app user=app_user'
+psql -X "host=$PWD/sockets port=6432 dbname=app user=app_user"
+psql -X "host=$PWD/sockets port=6432 dbname=pgbouncer user=pgbouncer"
 ```
 
-In terminal A, start a transaction and read its backend PID:
+With `auth_type = trust`, anyone who can reach the socket can claim a listed role without a password. The filesystem permissions control who can reach it. The empty `listen_addr` turns off the TCP listener. To enable TCP, set it to a loopback IP address. On the backend connection, `verify-full` verifies the certificate chain and the selected hostname before sending PostgreSQL credentials.
 
-```sql
-BEGIN;
-SELECT pg_backend_pid();
-```
+## Route and reuse connections
 
-In terminal B, request a backend PID:
+Each database and backend user has a separate pool. `default_pool_size` limits backend connections per pool. `max_client_conn` limits clients across the daemon. `client_login_timeout` limits the time to complete a login. A five-key TOML configuration with `listen`, `backend`, `database`, `user`, and `pool_size` also uses transaction pooling. Use the INI format above to supply backend credentials or configure multiple routes.
 
-```sql
-SELECT pg_backend_pid();
-```
+When importing a PgBouncer INI file, check the effective `pool_mode` for each database and user. The daemon accepts logins only on routes that resolve to `transaction`.
 
-The query in B waits because A holds the only backend. Commit in A:
+Use `default_pool_size` or a route's `pool_size` for backend capacity, and `max_client_conn` for client admission. The daemon accepts PgBouncer configuration files that contain reserve-pool, minimum-pool, and per-user or per-database connection limits. Only the pool-size and global client limits above enforce capacity. Supply credentials through the user list or the database route.
 
-```sql
-COMMIT;
-```
+`load_balance_hosts = round-robin` rotates through the host list when opening backends. `disable` keeps using a successful host and advances after a failure. `target_session_attrs` accepts `any`, `primary`, `standby`, `read-only`, and `read-write`. A primary with read-only transactions can satisfy `primary` and `read-only`. Eligibility depends on the status PostgreSQL reports after authentication and any `connect_query`. PostgreSQL 14 and later report the status needed for role selection. If a server reports insufficient information, use `any` or select a different server. [PgBouncer target selection proposal](https://github.com/pgbouncer/pgbouncer/pull/1534)
 
-The query in B then returns the same PID. The pooler assigns a backend connection when a client sends work. It keeps the connection while PostgreSQL reports an open transaction or the client has requests without replies. After PostgreSQL sends an idle `ReadyForQuery` message with status `I` and the pooler has received every reply, the pooler returns the connection to the idle pool for that database and user. Both clients stay connected while the pooler hands the backend from A to B.
+A `connect_query` must leave PostgreSQL outside a transaction. The pooler retires an unusable connection. It keeps an open or failed client transaction on its backend until commit, rollback, or disconnect. Applications that need persistent backend state, such as a `LISTEN` subscription, need a dedicated PostgreSQL connection.
 
-The pooler closes a backend when protocol state becomes uncertain. It tracks named prepared statements and client settings across backend assignments. PostgreSQL still executes queries on the assigned backend.
+For hostnames, `dns_max_ttl` controls the interval between address checks, including retries after a failed lookup. When an address disappears, the pooler retires its connections after their current transactions finish.
 
-The transaction runtime also accepts PgBouncer INI files. Set global `pool_mode = transaction` or set it on each database or user entry that the runtime should serve. An empty `listen_addr` disables TCP. `unix_socket_dir` controls the Unix socket directory, which defaults to `/tmp`. The daemon accepts Unix connections only from the same operating system user that owns the socket.
+| Global setting | Effect |
+| --- | --- |
+| `query_wait_timeout` | Limit how long a query can wait for an available backend. The default is 120 seconds. |
+| `query_timeout` | Limit elapsed time from query arrival, including the wait for a backend. A nonzero global value also applies while the query waits. |
+| `server_connect_timeout`, `server_login_retry` | Bound the connection attempt and the delay before retrying a failed login. |
+| `server_lifetime`, `server_idle_timeout` | Retire backends based on age or time spent idle. An active transaction can finish. |
+| `server_check_delay`, `server_check_query` | Check a backend before reuse after the configured idle interval. |
+| `server_reset_query_always`, `server_reset_query` | Enable a reset after each transaction and choose the SQL to run. The default reset query is `DISCARD ALL`. If a reset fails, the daemon discards the backend. |
+| `track_extra_parameters` | Track additional settings that PostgreSQL reports to the client and restore their values on the next backend. |
 
-Send the daemon a `SIGHUP` process signal or issue the admin `RELOAD` command to reload the configuration and reconcile backend pools. The daemon keeps startup-only listener settings until restart. It retires pools whose connection settings change.
+## Control the daemon
 
-## Run session pooling
+Run these commands in the `pgbouncer` admin database. Use `SHOW CONFIG` to inspect global settings, `SHOW DATABASES` to see the configured routes and `SHOW POOLS` to inspect the pools in use. An optional `db` argument selects a logical database from the INI file. Omit it for a daemon-wide operation.
 
-For session pooling, omit `pool_mode` from the TOML file. Restart the daemon to apply configuration changes.
+To grant console access to another login, list its name in `admin_users` and in the credential file. With trust authentication, anyone who can reach the listener can claim that name.
 
-```toml
-listen = "127.0.0.1:6432"
-backend = "127.0.0.1:5432"
-database = "app"
-user = "app_user"
-pool_size = 5
-```
+| Command | Effect |
+| --- | --- |
+| `SET key = value` | Change a runtime setting. `SHOW CONFIG` lists which settings accept changes. |
+| `PAUSE [db]`, `RESUME [db]` | Stop new work, wait for active transactions to release their backends, and close the backends. Resume lets waiting clients proceed. |
+| `DISABLE db`, `ENABLE db` | Reject or permit new logins to a database. Existing clients continue. |
+| `RECONNECT [db]`, `WAIT_CLOSE [db]` | Mark existing backends for retirement when released. New backends can open immediately. Wait for marked backends to close. |
+| `KILL [db]` | Drop the selected application clients and backends. After `KILL`, use `RESUME db` for each database that should accept work again. |
+| `KILL_CLIENT id` | Close the connection identified by `SHOW CLIENTS` and its assigned backend, if any. |
+| `RELOAD` | Reread the configuration and authentication files. Retire backends whose connection settings changed. |
+| `SHUTDOWN` | Exit immediately. |
+| `SHUTDOWN WAIT_FOR_SERVERS` | Stop accepting application connections and exit after active transactions release their servers. |
+| `SHUTDOWN WAIT_FOR_CLIENTS` | Stop accepting application connections and let existing clients continue until disconnect. |
 
-Use the same foreground command and client connection string from the transaction example. Configure PostgreSQL to trust the backend role from loopback. The client keeps one PostgreSQL connection for its whole session, across transactions and commits. After a clean disconnect, the pooler sends `DISCARD ALL` and waits for PostgreSQL to confirm the reset before it reuses the connection. The reset removes session state such as temporary tables and prepared statements. The pooler closes the backend if the client leaves a transaction open or streams `COPY` data.
+`SIGHUP` reloads. `SIGUSR1` pauses and `SIGUSR2` resumes. `SIGINT` waits for servers. `SIGTERM` waits for clients. `SIGQUIT`, or a second `SIGINT` or `SIGTERM` during shutdown, exits immediately. Use the instance's Unix admin socket to inspect it while it drains.
 
-The session runtime supports `application_name` and `client_encoding` at startup. It reuses a connection only when both settings match. It rejects other startup settings. PostgreSQL handles later `SET` commands. `pool_size` limits the PostgreSQL connections held by the pooler. Clients can wait up to 30 seconds for a slot.
+## Restart without interrupting active transactions
 
-If a client disconnects during a query, the pooler closes its connection. PostgreSQL can keep running the query until it detects the disconnect.
+Give each process its own socket directory and PID file. For Linux TCP listeners that share one port, set `so_reuseport = 1` on every instance. For Unix clients, configure a stable directory symlink as the client's `host`. Start the replacement in its own directory and verify a connection through it. Atomically switch the symlink to the replacement, then send `SIGTERM` to the old process. Clients connected to the old process can finish their work. It exits once they disconnect.
 
-## Runtime limits
+If a process crashed, confirm it has stopped before removing a stale socket or PID file from its instance directory. A new process requires unused paths.
 
-The transaction runtime serves database and user pairs set to transaction mode. Its TCP listener binds to loopback. The daemon rejects TLS modes that require encryption. It does not route query cancellation or replication connections. Its INI parser and admin console support a subset of PgBouncer settings and commands. The runtime reports errors for unsupported client authentication methods.
+Cancellation uses the pooler process that owns the client. During a rolling restart, a cancellation request can reach the other process and miss an old query. Send cancellation requests to the instance that accepted the client when its address is available.
 
-Transaction mode limits the number of backend connections for each database and backend user pair. It uses `pool_size` when set and `default_pool_size` otherwise. It does not enforce `max_client_conn`, `max_db_connections`, `max_db_client_connections`, `max_user_connections`, or `max_user_client_connections`. The pool also ignores reserve and minimum pool sizes and the `server_reset_query` and `server_reset_query_always` settings.
+## Run local tests
 
-A client that uses `LISTEN` to receive notifications needs a persistent backend connection. Use session pooling for that listener. A client that only sends `NOTIFY` can use transaction pooling.
-
-If a database route uses `connect_query` to initialize each backend, the query must leave PostgreSQL outside a transaction. The pooler closes a new backend that still has an open or failed transaction after initialization.
-
-The session runtime serves one database and one login role. It uses trust authentication and plaintext TCP. Its startup packets can be up to 64 KiB. PostgreSQL message lengths can be up to 16 MiB. The pooler closes a session if it cannot finish writing a message within 30 seconds. Queries can run longer.
-
-## Run the session regression tests
-
-Install Rust with Cargo, Python 3.10 or later, `uv`, and PostgreSQL server tools. The test runner needs `pg_config`, `initdb`, and `pg_ctl` on `PATH`. Run it as a regular user because PostgreSQL refuses to initialize a cluster as root.
-
-```sh
-./test/run-integration.sh
-```
-
-The script builds `pgbrouncer`, creates a disposable PostgreSQL cluster, runs the Python session tests, and stops the cluster. The tests cover session pinning and reset, queued clients, startup rejection, `COPY`, prepared queries, and backend failure handling.
-
-## Run the selected upstream transaction tests
-
-The transaction runner stages 71 selected test cases from PgBouncer commit `ac3bb6d748cefc9470c2c66e061549a59a072ce3`. The node list is in [`test/transaction_upstream_nodes.txt`](test/transaction_upstream_nodes.txt). The runner uses the bundled test sources, builds the Rust binary when `--build` is present, creates a disposable PostgreSQL cluster, and writes reports under `target/transaction-upstream/`.
-
-Install the Python test dependencies and run the Rust cases:
+Build the daemon with Rust, `pkg-config`, and the OpenSSL development headers and libraries. Run the integration tests as a regular OS user with Python 3.10 or later, `uv`, the `openssl` command, and PostgreSQL server tools including `pg_config`, `initdb`, `pg_ctl`, `psql`, and `pg_basebackup`. Install the locked Python dependencies and run the local suite.
 
 ```sh
 uv sync --locked --extra test
+cargo test --locked
+./test/run-integration.sh
 .venv/bin/python -I test/run_upstream_transaction.py --target rust --build
 ```
 
-The runner needs Python 3.10 or later, PostgreSQL tools including `pg_config`, `initdb`, `pg_ctl`, and `psql`, OpenSSL for the upstream certificate fixtures, and the Python packages installed by `uv sync --extra test`. It runs the Rust executable against real PostgreSQL connections. It does not run the full PgBouncer suite.
-
-Some selected tests need extra tools. Two server-check cases need Linux `socat`. The prepared statement `Close` cases need psycopg 3.2 or later linked to libpq, PostgreSQL's client library, version 17 or later. The fixture uses OpenSSL to create certificates. Four TLS reload cases check pool invalidation with plaintext connections. The Rust runtime does not negotiate TLS.
-
-To run the pipeline latency test without a skip, install Linux `tc` and run the suite inside a disposable network namespace, an isolated network stack, with `sudo` access. The fixture adds and removes a delay rule on that namespace's loopback interface. Run:
-
-```sh
-USE_SUDO=1 .venv/bin/python -I test/run_upstream_transaction.py --target rust
-```
-
-To compare with the PgBouncer C reference, use a checkout at the pinned commit with its C executable built with TLS support:
-
-```sh
-.venv/bin/python -I test/run_upstream_transaction.py --target reference --upstream-root ../pgbouncer
-```
-
-The Rust target needs no PgBouncer C build. Use `--bouncer-exe` with `--target reference` when the C executable is elsewhere. Cases with missing optional tools or client library support skip, so a run can report fewer than 71 passes.
+The upstream runner stages selected test cases in a temporary directory and writes its case-by-case results to `target/transaction-upstream/`. Some cases need Linux `socat` or libpq 17 or later. The latency test installs a temporary loopback delay. Run it only inside an isolated Linux network namespace with `tc`, `sudo`, and `USE_SUDO=1`. For the full run, provide IPv6 loopback connectivity in that namespace and pass `--require-no-skips` to the upstream runner. The three inventories identify each selected upstream case. [Transaction regressions](test/transaction_upstream_nodes.txt) · [Deployment tests](test/deployment_upstream_nodes.txt) · [Target selection tests](test/target_session_attrs_nodes.txt)

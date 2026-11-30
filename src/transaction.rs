@@ -8,24 +8,24 @@ use std::time::{Duration, Instant};
 
 use bytes::{Buf, Bytes, BytesMut};
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, ReadHalf, WriteHalf};
-use tokio::time::{sleep_until, timeout};
+use tokio::time::{sleep_until, timeout, timeout_at};
 
 use crate::protocol::{FrameReader, frame, frame_body, frame_kind};
+use crate::txn_cancel::{CancelBinding, CancelKey, CancelTarget};
 use crate::txn_config::{self, Level, Route, TxnConfig, log};
 use crate::txn_params::{Attach, Tracking, Vars, Welcome, apply_startup_param};
 use crate::txn_pool::{Backend, Pool, duration_option};
 use crate::txn_prepared::{ClientStatements, Counts, Exchange};
 use crate::txn_registry::PoolRegistry;
 use crate::txn_startup::{
-    Login, authenticate, client_frame, client_welcome, pooler_error, read_login,
+    Login, Startup, authenticate, client_frame, client_welcome, pooler_error, read_startup,
 };
 use crate::txn_state::{
-    ClientInfo, ClientSlot, ClientState, Control, PreparedEvent, ShutdownMode, is_shutdown_error,
-    serve_admin, shutdown_error,
+    ClientAdmission, ClientInfo, ClientSlot, ClientState, Control, PreparedEvent, ShutdownMode,
+    is_shutdown_error, serve_admin, shutdown_error,
 };
 
 const ADMIN_DATABASE: &str = "pgbouncer";
-const STARTUP_TIMEOUT: Duration = Duration::from_secs(5);
 const ATTACH_TIMEOUT: Duration = Duration::from_secs(30);
 const FRAME_WRITE_TIMEOUT: Duration = Duration::from_secs(30);
 const BUFFER_LIMIT: usize = 1024 * 1024;
@@ -100,6 +100,8 @@ impl Runtime {
             users: HashMap::new(),
             config_path: config.config_path.clone(),
             passwords,
+            auth_hba: config.auth_hba.clone(),
+            server_tls: config.server_tls.clone(),
         }
     }
 
@@ -142,6 +144,33 @@ impl Runtime {
         self.registry.reconnect(database);
     }
 
+    /// Closes the checkout gate and invalidates backend generations for a
+    /// database, or for every non-admin database.
+    pub fn begin_pause_pools(&self, database: Option<&str>) -> Result<(), String> {
+        self.control.begin_pause(database)?;
+        self.registry.pause(database);
+        Ok(())
+    }
+
+    /// Waits until every backend slot in the selected pools has closed.
+    pub async fn wait_pause_pools(&self, database: Option<&str>) {
+        self.control.wait_servers_closed(database).await;
+    }
+
+    /// Pauses checkout and waits for active and connecting backends to close.
+    pub async fn pause_pools(&self, database: Option<&str>) -> Result<(), String> {
+        self.begin_pause_pools(database)?;
+        self.wait_pause_pools(database).await;
+        Ok(())
+    }
+
+    /// Reopens checkout after a database or whole-pool pause.
+    pub fn resume_pools(&self, database: Option<&str>) -> Result<(), String> {
+        self.control.resume(database)?;
+        self.registry.resume(database);
+        Ok(())
+    }
+
     /// Reloads configuration and reconciles existing backend pools.
     pub fn reload_config(&self) -> io::Result<()> {
         txn_config::reload_shared(&self.config)?;
@@ -152,102 +181,250 @@ impl Runtime {
 
 /// Serves one frontend connection in transaction mode.
 pub async fn serve(
-    mut socket: BoxStream,
+    socket: BoxStream,
     rt: Arc<Runtime>,
     local_peer: Option<u32>,
+    admin_only: bool,
+    accepted_at: Instant,
+    peer_addr: Option<std::net::SocketAddr>,
 ) -> io::Result<()> {
-    let login = match timeout(STARTUP_TIMEOUT, read_login(&mut socket)).await {
-        Ok(Ok(login)) => login,
-        Ok(Err(error)) => {
-            reject(&mut socket, &error).await;
+    let mut socket = Some(socket);
+    let timeout_result = {
+        let config = rt.config.read().unwrap_or_else(PoisonError::into_inner);
+        config.client_login_timeout()
+    };
+    let client_login_timeout = match timeout_result {
+        Ok(timeout) => timeout,
+        Err(error) => {
+            reject(
+                socket.as_mut().expect("frontend socket is available"),
+                &error,
+            )
+            .await;
             return Ok(());
         }
-        Err(_) => return Ok(()),
     };
+    let mut phase = LoginPhase::Startup;
+    let prepare = prepare_connection(
+        &mut socket,
+        &mut phase,
+        Arc::clone(&rt),
+        local_peer,
+        admin_only,
+        peer_addr,
+    );
+    let prepared = if client_login_timeout.is_zero() {
+        prepare.await?
+    } else {
+        match timeout_at(
+            tokio::time::Instant::from_std(accepted_at + client_login_timeout),
+            prepare,
+        )
+        .await
+        {
+            Ok(result) => result?,
+            Err(_) => {
+                if matches!(
+                    phase,
+                    LoginPhase::WaitingForWelcome | LoginPhase::BackendLogin
+                ) && let Some(socket) = socket.as_mut()
+                {
+                    reject_with(socket, "08P01", "client_login_timeout (server down)").await;
+                }
+                return Ok(());
+            }
+        }
+    };
+
+    match prepared {
+        PreparedConnection::Session(session) => (*session).run().await,
+        PreparedConnection::Admin(socket, login) => {
+            serve_admin(socket, rt, *login, local_peer).await
+        }
+        PreparedConnection::Done => Ok(()),
+    }
+}
+
+enum PreparedConnection {
+    Session(Box<Session>),
+    Admin(BoxStream, Box<Login>),
+    Done,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum LoginPhase {
+    Startup,
+    Authentication,
+    WaitingForWelcome,
+    BackendLogin,
+    FrontendWelcome,
+}
+
+enum WelcomeWriteOutcome {
+    Complete,
+    Cancelled,
+    Shutdown,
+    Failed,
+}
+
+async fn write_frontend_welcome(
+    socket: &mut BoxStream,
+    frames: &[Bytes],
+    client_slot: &mut ClientSlot,
+    control: &Control,
+) -> WelcomeWriteOutcome {
+    for frame in frames {
+        let mut offset = 0;
+        while offset < frame.len() {
+            let write = tokio::select! {
+                biased;
+                _ = client_slot.cancelled() => return WelcomeWriteOutcome::Cancelled,
+                _ = control.shutdown_refuses_work() => None,
+                result = socket.write(&frame[offset..]) => Some(result),
+            };
+            match write {
+                None => {
+                    if offset > 0 {
+                        let finish = tokio::select! {
+                            biased;
+                            _ = client_slot.cancelled() => return WelcomeWriteOutcome::Cancelled,
+                            result = timeout(
+                                FRAME_WRITE_TIMEOUT,
+                                socket.write_all(&frame[offset..]),
+                            ) => result,
+                        };
+                        if !matches!(finish, Ok(Ok(()))) {
+                            return WelcomeWriteOutcome::Failed;
+                        }
+                    }
+                    return WelcomeWriteOutcome::Shutdown;
+                }
+                Some(Ok(0)) | Some(Err(_)) => return WelcomeWriteOutcome::Failed,
+                Some(Ok(written)) => offset += written,
+            }
+        }
+    }
+    WelcomeWriteOutcome::Complete
+}
+
+struct CancelRegistration {
+    control: Control,
+    key: CancelKey,
+    binding: Arc<CancelBinding>,
+}
+
+impl CancelRegistration {
+    fn new(control: Control, key: CancelKey, binding: Arc<CancelBinding>) -> Self {
+        Self {
+            control,
+            key,
+            binding,
+        }
+    }
+}
+
+impl Drop for CancelRegistration {
+    fn drop(&mut self) {
+        self.control.unregister_cancel_key(self.key, &self.binding);
+    }
+}
+
+async fn prepare_connection(
+    socket_slot: &mut Option<BoxStream>,
+    phase: &mut LoginPhase,
+    rt: Arc<Runtime>,
+    local_peer: Option<u32>,
+    admin_only: bool,
+    peer_addr: Option<std::net::SocketAddr>,
+) -> io::Result<PreparedConnection> {
+    let socket = socket_slot.as_mut().expect("frontend socket is available");
+    let remote_ip = peer_addr.map(|address| address.ip());
+    let startup = match read_startup(socket).await {
+        Ok(startup) => startup,
+        Err(error) => {
+            reject(socket, &error).await;
+            return Ok(PreparedConnection::Done);
+        }
+    };
+    let login = match startup {
+        Startup::Cancel(key) => {
+            if let Some(binding) = rt.control.lookup_cancel_key(key)
+                && let Err(error) = binding.dispatch().await
+            {
+                log(
+                    Level::Log,
+                    format!("could not dispatch PostgreSQL cancel: {error}"),
+                );
+            }
+            return Ok(PreparedConnection::Done);
+        }
+        Startup::Login(login) => *login,
+    };
+    *phase = LoginPhase::Authentication;
 
     if login.database == ADMIN_DATABASE {
         let config = rt.authentication_config(&login);
-        if let Err(error) = authenticate(&mut socket, &login, &config, local_peer).await {
-            reject(&mut socket, &error).await;
-            return Ok(());
+        if let Err(error) = authenticate(socket, &login, &config, local_peer, remote_ip).await {
+            reject(socket, &error).await;
+            return Ok(PreparedConnection::Done);
         }
-        return serve_admin(socket, rt, login, local_peer).await;
+        let frontend = socket_slot.take().expect("frontend socket is available");
+        return Ok(PreparedConnection::Admin(frontend, Box::new(login)));
     }
 
-    if rt.control.shutdown_mode() != ShutdownMode::None {
-        reject_with(&mut socket, "57P01", "server shutting down").await;
-        return Ok(());
+    if admin_only || rt.control.shutdown_mode() != ShutdownMode::None {
+        reject_with(socket, "57P01", "server shutting down").await;
+        return Ok(PreparedConnection::Done);
     }
-    if let Err(error) = rt.route_for_login(&login) {
-        reject(&mut socket, &error).await;
-        return Ok(());
+    let max_client_conn_result = {
+        let config = rt.config.read().unwrap_or_else(PoisonError::into_inner);
+        config.max_client_conn()
+    };
+    let max_client_conn = match max_client_conn_result {
+        Ok(limit) => limit,
+        Err(error) => {
+            reject(socket, &error).await;
+            return Ok(PreparedConnection::Done);
+        }
+    };
+    let Some(admission) = rt.control.try_admit_client(max_client_conn) else {
+        reject_with(socket, "53300", "max_client_conn limit reached").await;
+        return Ok(PreparedConnection::Done);
+    };
+
+    let route = match rt.route_for_login(&login) {
+        Ok(route) => route,
+        Err(error) => {
+            reject(socket, &error).await;
+            return Ok(PreparedConnection::Done);
+        }
+    };
+    if rt.control.database_disabled(&route.name) {
+        reject_with(
+            socket,
+            "3D000",
+            &format!("database \"{}\" is disabled", route.name),
+        )
+        .await;
+        return Ok(PreparedConnection::Done);
     }
     let auth_config = rt.authentication_config(&login);
-    if let Err(error) = authenticate(&mut socket, &login, &auth_config, local_peer).await {
-        reject(&mut socket, &error).await;
-        return Ok(());
+    if let Err(error) = authenticate(socket, &login, &auth_config, local_peer, remote_ip).await {
+        reject(socket, &error).await;
+        return Ok(PreparedConnection::Done);
     }
     let (route, pool) = match rt.pool_for_login(&login) {
         Ok(route_and_pool) => route_and_pool,
         Err(error) => {
-            reject(&mut socket, &error).await;
-            return Ok(());
+            reject(socket, &error).await;
+            return Ok(PreparedConnection::Done);
         }
     };
-
-    let (limits, max_prepared) = match (
-        Limits::from_options(&route.options),
-        max_prepared_statements(&route.options),
-    ) {
-        (Ok(limits), Ok(max_prepared)) => (limits, max_prepared),
-        (Err(error), _) | (_, Err(error)) => {
-            reject(&mut socket, &error).await;
-            return Ok(());
-        }
-    };
-    let mut client = match client_vars(pool.tracking(), &login) {
-        Ok(client) => client,
-        Err(error) => {
-            reject(&mut socket, &error).await;
-            return Ok(());
-        }
-    };
-
-    let login = Arc::new(login);
-    let welcome = match pool.welcome() {
-        Some(welcome) => welcome,
-        None => match pool.clone().login_fresh(login.clone()).await {
-            Ok(welcome) => welcome,
-            Err(error) => {
-                reject(&mut socket, &error).await;
-                return Ok(());
-            }
-        },
-    };
-    let frames = match welcome.client_frames(&mut client) {
-        Ok(frames) => frames,
-        Err(error) => {
-            reject(&mut socket, &error).await;
-            return Ok(());
-        }
-    };
-    let mut frames = client_welcome(&frames, route.pool_mode(), max_prepared);
-    let ready = frames
-        .iter()
-        .rposition(|message| frame_kind(message) == b'Z')
-        .unwrap_or(frames.len());
-    frames.insert(ready, backend_key_data()?);
-    for message in &frames {
-        if socket.write_all(message).await.is_err() {
-            return Ok(());
-        }
-    }
-
-    let client_slot = rt.control.register_client(ClientInfo {
+    let mut client_slot = rt.control.register_pending_client(ClientInfo {
         user: login.user.clone(),
         database: route.name.clone(),
-        remote_addr: String::new(),
-        remote_port: 0,
+        remote_addr: peer_addr.map_or_else(String::new, |addr| addr.ip().to_string()),
+        remote_port: peer_addr.map_or(0, |addr| addr.port()),
         local_addr: String::new(),
         local_port: 0,
         application_name: login
@@ -256,8 +433,102 @@ pub async fn serve(
             .cloned()
             .unwrap_or_default(),
     });
-    let (reader, writer) = tokio::io::split(socket);
-    Session {
+    *phase = LoginPhase::WaitingForWelcome;
+    let gate_result = tokio::select! {
+        biased;
+        _ = client_slot.cancelled() => return Ok(PreparedConnection::Done),
+        _ = rt.control.shutdown_refuses_work() => {
+            reject_with(socket, "57P01", "server shutting down").await;
+            return Ok(PreparedConnection::Done);
+        },
+        result = rt.control.wait_gate(&route.name) => result,
+    };
+    if let Err(error) = gate_result {
+        reject(socket, &error).await;
+        return Ok(PreparedConnection::Done);
+    }
+
+    let (limits, max_prepared) = match (
+        Limits::from_options(&route.options),
+        max_prepared_statements(&route.options),
+    ) {
+        (Ok(limits), Ok(max_prepared)) => (limits, max_prepared),
+        (Err(error), _) | (_, Err(error)) => {
+            reject(socket, &error).await;
+            return Ok(PreparedConnection::Done);
+        }
+    };
+    let mut client = match client_vars(pool.tracking(), &login) {
+        Ok(client) => client,
+        Err(error) => {
+            reject(socket, &error).await;
+            return Ok(PreparedConnection::Done);
+        }
+    };
+
+    let login = Arc::new(login);
+    let welcome = match pool.welcome() {
+        Some(welcome) => {
+            *phase = LoginPhase::FrontendWelcome;
+            welcome
+        }
+        None => {
+            *phase = LoginPhase::BackendLogin;
+            let result = tokio::select! {
+                biased;
+                _ = client_slot.cancelled() => return Ok(PreparedConnection::Done),
+                _ = rt.control.shutdown_refuses_work() => {
+                    reject_with(socket, "57P01", "server shutting down").await;
+                    return Ok(PreparedConnection::Done);
+                },
+                result = pool.clone().login_fresh(login.clone()) => result,
+            };
+            *phase = LoginPhase::FrontendWelcome;
+            match result {
+                Ok(welcome) => welcome,
+                Err(error) => {
+                    reject(socket, &error).await;
+                    return Ok(PreparedConnection::Done);
+                }
+            }
+        }
+    };
+    let frames = match welcome.client_frames(&mut client) {
+        Ok(frames) => frames,
+        Err(error) => {
+            reject(socket, &error).await;
+            return Ok(PreparedConnection::Done);
+        }
+    };
+    let mut frames = client_welcome(&frames, route.pool_mode(), max_prepared);
+    let ready = frames
+        .iter()
+        .rposition(|message| frame_kind(message) == b'Z')
+        .unwrap_or(frames.len());
+    let (cancel_key, cancel_binding) = loop {
+        let key = CancelKey::random()?;
+        let binding = Arc::new(CancelBinding::new());
+        if rt.control.register_cancel_key(key, Arc::clone(&binding)) {
+            break (key, binding);
+        }
+    };
+    let registration =
+        CancelRegistration::new(rt.control.clone(), cancel_key, Arc::clone(&cancel_binding));
+    frames.insert(ready, cancel_key.backend_key_data()?);
+    match write_frontend_welcome(socket, &frames, &mut client_slot, &rt.control).await {
+        WelcomeWriteOutcome::Complete => {}
+        WelcomeWriteOutcome::Cancelled | WelcomeWriteOutcome::Failed => {
+            return Ok(PreparedConnection::Done);
+        }
+        WelcomeWriteOutcome::Shutdown => {
+            reject_with(socket, "57P01", "server shutting down").await;
+            return Ok(PreparedConnection::Done);
+        }
+    }
+    client_slot.mark_login_complete();
+    let frontend = socket_slot.take().expect("frontend socket is available");
+    let (reader, writer) = tokio::io::split(frontend);
+    let session = Session {
         runtime: Arc::clone(&rt),
         control: rt.control.clone(),
         database: route.name.clone(),
@@ -279,9 +550,11 @@ pub async fn serve(
         to_backend: BytesMut::new(),
         flow: Flow::default(),
         checkout: None,
-    }
-    .run()
-    .await
+        cancel_binding,
+        _cancel_registration: registration,
+        _admission: admission,
+    };
+    Ok(PreparedConnection::Session(Box::new(session)))
 }
 
 type CheckoutFuture = Pin<Box<dyn Future<Output = io::Result<Box<Backend>>> + Send>>;
@@ -294,6 +567,7 @@ struct Limits {
     idle_transaction: Option<Duration>,
     transaction: Option<Duration>,
     query: Option<Duration>,
+    query_while_waiting: Option<Duration>,
 }
 
 impl Limits {
@@ -303,6 +577,7 @@ impl Limits {
             idle_transaction: limit(options, "idle_transaction_timeout")?,
             transaction: limit(options, "transaction_timeout")?,
             query: limit(options, "query_timeout")?,
+            query_while_waiting: None,
         })
     }
 }
@@ -342,10 +617,14 @@ impl Flow {
         self.ready_expected == 0 && !self.extended_open && self.transaction == b'I'
     }
 
-    fn begin_request(&mut self) {
-        if self.ready_expected == 0 {
+    fn start_request(&mut self) {
+        if self.ready_expected == 0 && self.request_started.is_none() {
             self.request_started = Some(Instant::now());
         }
+    }
+
+    fn begin_request(&mut self) {
+        self.start_request();
         self.ready_expected += 1;
     }
 }
@@ -372,6 +651,9 @@ struct Session {
     to_backend: BytesMut,
     flow: Flow,
     checkout: Option<CheckoutFuture>,
+    cancel_binding: Arc<CancelBinding>,
+    _cancel_registration: CancelRegistration,
+    _admission: ClientAdmission,
 }
 
 enum Event {
@@ -382,6 +664,7 @@ enum Event {
     ToClient(io::Result<usize>),
     ToBackend(io::Result<usize>),
     Checkout(io::Result<Box<Backend>>),
+    Cancelled,
 }
 
 #[derive(Debug, Eq, PartialEq)]
@@ -393,6 +676,7 @@ enum Step {
 impl Session {
     async fn run(mut self) -> io::Result<()> {
         let outcome = self.pump().await;
+        self.cancel_binding.unassign().await;
         // Dropping an attached backend closes it. It is never reused with
         // unknown state.
         self.backend = None;
@@ -430,6 +714,7 @@ impl Session {
                     Event::ToBackend(written)
                 }
                 ready = await_checkout(&mut self.checkout), if checking => Event::Checkout(ready),
+                _ = self.client_slot.cancelled() => Event::Cancelled,
                 _ = sleep_until(deadline.map_or_else(tokio::time::Instant::now, tokio::time::Instant::from_std)),
                     if deadline.is_some() => Event::Timer,
                 else => Event::Done,
@@ -437,6 +722,7 @@ impl Session {
 
             match event {
                 Event::Done => return Ok(()),
+                Event::Cancelled => return Ok(()),
                 Event::Timer => {
                     if let Some(message) = self.expire(Instant::now()) {
                         log(Level::Log, format!("closing because: {message}"));
@@ -450,14 +736,18 @@ impl Session {
                     if frame_kind(&message) == b'X' {
                         return Ok(());
                     }
+                    if self.backend.is_some() || !matches!(frame_kind(&message), b'S' | b'H') {
+                        self.flow.start_request();
+                    }
+                    self.begin_cancel_request(&message).await;
                     if self.checkout.is_some() {
                         self.inbox.push_back(message);
-                    } else if self.on_client(message)? == Step::Close {
+                    } else if self.on_client(message).await? == Step::Close {
                         return Ok(());
                     }
                 }
                 Event::Client(_) => return Ok(()),
-                Event::Backend(Ok(Some(message))) => self.on_backend(message)?,
+                Event::Backend(Ok(Some(message))) => self.on_backend(message).await?,
                 Event::Backend(Ok(None)) => return Err(backend_closed()),
                 Event::Backend(Err(error)) => return Err(error),
                 Event::ToClient(Ok(0)) | Event::ToClient(Err(_)) => return Ok(()),
@@ -468,12 +758,22 @@ impl Session {
                         "could not write to PostgreSQL",
                     ));
                 }
-                Event::ToBackend(Ok(written)) => self.to_backend.advance(written),
+                Event::ToBackend(Ok(written)) => {
+                    self.to_backend.advance(written);
+                    if self.to_backend.is_empty()
+                        && let Err(error) = self.cancel_binding.activate_request().await
+                    {
+                        log(
+                            Level::Log,
+                            format!("could not dispatch PostgreSQL cancel: {error}"),
+                        );
+                    }
+                }
                 Event::ToBackend(Err(error)) => return Err(error),
                 Event::Checkout(Ok(backend)) => {
                     self.checkout = None;
                     self.attach(*backend).await?;
-                    if self.drain_inbox()? == Step::Close {
+                    if self.drain_inbox().await? == Step::Close {
                         return Ok(());
                     }
                 }
@@ -500,7 +800,6 @@ impl Session {
         self.client_slot.set_state(ClientState::Active);
         self.backend = Some(backend);
         self.exchange = Exchange::new();
-        self.flow = Flow::default();
         Ok(())
     }
 
@@ -536,7 +835,7 @@ impl Session {
         Ok(())
     }
 
-    fn on_client(&mut self, message: Bytes) -> io::Result<Step> {
+    async fn on_client(&mut self, message: Bytes) -> io::Result<Step> {
         if frame_kind(&message) == b'X' {
             return Ok(Step::Close);
         }
@@ -551,14 +850,14 @@ impl Session {
             }
             return Ok(Step::Continue);
         }
-        self.forward(message)?;
+        self.forward(message).await?;
         Ok(Step::Continue)
     }
 
     /// Sends one client message through the statement translator. The
     /// translator may add backend messages or local replies, and it counts
     /// as one request for every Query, FunctionCall, or Sync sent.
-    fn forward(&mut self, message: Bytes) -> io::Result<()> {
+    async fn forward(&mut self, message: Bytes) -> io::Result<()> {
         let Some(backend) = self.backend.as_mut() else {
             return Err(protocol_error("client message arrived without a backend"));
         };
@@ -569,6 +868,15 @@ impl Session {
             self.runtime.max_prepared_statements(),
             message,
         )?;
+        let cancel_target = if out.to_backend.is_empty() {
+            None
+        } else {
+            Some(CancelTarget::new(
+                backend.endpoint.clone(),
+                backend.backend_key,
+                self.pool.route_snapshot(),
+            ))
+        };
         self.client_slot
             .set_prepared_statements(self.statements.len());
         backend
@@ -586,6 +894,9 @@ impl Session {
         for frame in out.to_client {
             self.to_client.extend_from_slice(&frame);
         }
+        if let Some(target) = cancel_target {
+            self.cancel_binding.bind_target(target).await;
+        }
         Ok(())
     }
 
@@ -598,6 +909,12 @@ impl Session {
             }
             b'P' | b'B' | b'D' | b'E' | b'C' | b'H' => self.flow.extended_open = true,
             _ => {}
+        }
+    }
+
+    async fn begin_cancel_request(&mut self, message: &[u8]) {
+        if matches!(frame_kind(message), b'Q' | b'F' | b'E') {
+            self.cancel_binding.begin_request().await;
         }
     }
 
@@ -616,44 +933,48 @@ impl Session {
         }
     }
 
-    fn on_backend(&mut self, message: Bytes) -> io::Result<()> {
+    async fn on_backend(&mut self, message: Bytes) -> io::Result<()> {
         let kind = frame_kind(&message);
-        let Some(backend) = self.backend.as_mut() else {
-            return Err(protocol_error(
-                "PostgreSQL sent a message without a backend",
-            ));
+        let frames = {
+            let Some(backend) = self.backend.as_mut() else {
+                return Err(protocol_error(
+                    "PostgreSQL sent a message without a backend",
+                ));
+            };
+            if kind == b'S' {
+                self.pool.tracking().observe_status(
+                    &mut backend.vars,
+                    Some(&mut self.client),
+                    &message,
+                );
+            }
+            self.exchange.server_frame(
+                &mut self.statements,
+                &mut backend.statements,
+                self.runtime.max_prepared_statements(),
+                message.clone(),
+            )?
         };
-        if kind == b'S' {
-            self.pool.tracking().observe_status(
-                &mut backend.vars,
-                Some(&mut self.client),
-                &message,
-            );
-        }
-        let frames = self.exchange.server_frame(
-            &mut self.statements,
-            &mut backend.statements,
-            self.runtime.max_prepared_statements(),
-            message.clone(),
-        )?;
         self.client_slot
             .set_prepared_statements(self.statements.len());
-        backend
-            .server
-            .set_prepared_statements(backend.statements.len());
+        if let Some(backend) = self.backend.as_ref() {
+            backend
+                .server
+                .set_prepared_statements(backend.statements.len());
+        }
 
         for frame in &frames {
             self.to_client.extend_from_slice(frame);
         }
         if kind == b'Z' {
-            self.on_ready(&message)?;
+            self.on_ready(&message).await?;
         }
         Ok(())
     }
 
     /// A ReadyForQuery settles one request. The backend is released when the
     /// session is idle and the translator has no pending work.
-    fn on_ready(&mut self, message: &[u8]) -> io::Result<()> {
+    async fn on_ready(&mut self, message: &[u8]) -> io::Result<()> {
         let status = match frame_body(message) {
             [status @ (b'I' | b'T' | b'E')] => *status,
             _ => return Err(protocol_error("PostgreSQL sent an invalid ReadyForQuery")),
@@ -669,6 +990,7 @@ impl Session {
             && let Some(started) = self.flow.request_started.take()
         {
             self.control.record_query(&self.database, started.elapsed());
+            self.cancel_binding.clear_request().await;
         }
         if status == b'I'
             && let Some(started) = self.flow.transaction_started.take()
@@ -686,22 +1008,28 @@ impl Session {
         }
 
         if self.flow.is_idle() && self.exchange.is_idle() {
-            self.detach()?;
+            self.detach().await?;
         }
         Ok(())
     }
 
     /// Returns the backend to the idle list. Anything left in its input or
     /// output buffer means the connection is out of step, so it is closed.
-    fn detach(&mut self) -> io::Result<()> {
+    async fn detach(&mut self) -> io::Result<()> {
         let Some(backend) = self.backend.take() else {
             return Ok(());
         };
         if !self.to_backend.is_empty() || !backend.socket.reader.buffer_is_empty() {
+            self.cancel_binding.unassign().await;
             drop(backend);
             return Err(protocol_error("PostgreSQL sent data after ReadyForQuery"));
         }
-        self.pool.release(backend);
+        let ambiguous_cancel = self.cancel_binding.unassign().await;
+        if ambiguous_cancel {
+            drop(backend);
+        } else {
+            self.pool.release_after_transaction(backend);
+        }
         self.client_slot.set_state(ClientState::Idle);
         self.flow = Flow::default();
         self.exchange = Exchange::new();
@@ -717,6 +1045,14 @@ impl Session {
             )));
         }
         self.limits = Limits::from_options(&route.options)?;
+        self.limits.query_while_waiting = {
+            let config = self
+                .runtime
+                .config
+                .read()
+                .unwrap_or_else(PoisonError::into_inner);
+            limit(&config.options, "query_timeout")?
+        };
         self.pool = pool.clone();
         self.client_slot.set_state(ClientState::Waiting);
         self.checkout_started = Instant::now();
@@ -731,7 +1067,7 @@ impl Session {
             };
             let result = tokio::select! {
                 biased;
-                _ = control.shutdown_requested() => Err(shutdown_error()),
+                _ = control.shutdown_refuses_work() => Err(shutdown_error()),
                 result = checkout => result,
             };
             result.map(Box::new)
@@ -739,9 +1075,9 @@ impl Session {
         Ok(())
     }
 
-    fn drain_inbox(&mut self) -> io::Result<Step> {
+    async fn drain_inbox(&mut self) -> io::Result<Step> {
         while let Some(message) = self.inbox.pop_front() {
-            if self.on_client(message)? == Step::Close {
+            if self.on_client(message).await? == Step::Close {
                 return Ok(Step::Close);
             }
         }
@@ -768,7 +1104,12 @@ impl Session {
             (Some(limit), Some(started)) => Some((started + limit, "transaction timeout")),
             _ => None,
         };
-        let query = match (self.limits.query, flow.request_started) {
+        let query_limit = if self.checkout.is_some() {
+            self.limits.query_while_waiting
+        } else {
+            self.limits.query
+        };
+        let query = match (query_limit, flow.request_started) {
             (Some(limit), Some(started)) => Some((started + limit, "query timeout")),
             _ => None,
         };
@@ -887,15 +1228,6 @@ async fn reject(socket: &mut BoxStream, error: &io::Error) {
 async fn reject_with(socket: &mut BoxStream, sqlstate: &str, message: &str) {
     let frame = pooler_error(sqlstate, message);
     let _ = timeout(FRAME_WRITE_TIMEOUT, socket.write_all(&frame)).await;
-}
-
-/// BackendKeyData for the client. The key is not a live cancel credential,
-/// because cancel requests are outside this port.
-fn backend_key_data() -> io::Result<Bytes> {
-    let mut body = Vec::with_capacity(8);
-    body.extend_from_slice(&std::process::id().to_be_bytes());
-    body.extend_from_slice(&0_u32.to_be_bytes());
-    frame(b'K', &body)
 }
 
 fn max_prepared_statements(options: &HashMap<String, String>) -> io::Result<usize> {
