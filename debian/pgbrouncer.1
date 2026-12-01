@@ -1,0 +1,130 @@
+.TH PGBROUNCER 1 "December 2026" "pgbrouncer 0.1.0" "User Commands"
+.SH NAME
+pgbrouncer \- PostgreSQL transaction pooler
+.SH SYNOPSIS
+.B pgbrouncer
+.RI [ OPTION ]...
+.I CONFIG_FILE
+.SH DESCRIPTION
+.B pgbrouncer
+accepts PostgreSQL client connections and assigns a backend connection for
+each transaction. It returns the backend connection to its pool after the
+transaction ends and the server has answered all outstanding requests.
+.PP
+The program reads one PgBouncer-compatible INI file or a transaction-mode TOML
+file. It runs in the foreground and writes log messages to standard error
+and, when configured, to a log file.
+.SH OPTIONS
+.TP
+.BR -q , " " --quiet
+Do not write log messages to standard error.
+.TP
+.BR -V , " " --version
+Print the version and exit.
+.TP
+.BR -h , " " --help
+Print a short usage message and exit.
+.SH CONFIGURATION
+Pass one configuration file as the final command-line argument. The INI
+format uses the
+.B [pgbouncer]
+section for global settings and the
+.B [databases]
+section for backend routes. The daemon accepts only loopback TCP addresses.
+Set
+.B listen_addr
+to an empty value to disable TCP. A Unix socket can remain enabled by setting
+.BR unix_socket_dir .
+.PP
+See the installed example at
+.IR /usr/share/doc/pgbrouncer/examples/pgbrouncer.ini .
+.SH SYSTEMD SERVICE
+The package installs
+.BR pgbrouncer.service ,
+but does not enable or start it. The service starts only when both
+.I /etc/pgbrouncer/pgbrouncer.ini
+and
+.I /etc/pgbrouncer/userlist.txt
+exist. It runs as the
+.B pgbrouncer
+system user, reads those files directly, and creates a private Unix socket in
+.IR /run/pgbrouncer .
+The service does not listen on TCP by default. Its sample configuration has no
+database routes, so clients cannot reach a backend until an administrator adds
+one.
+.PP
+Create the configuration directory and copy the example with restricted
+permissions:
+.PP
+.nf
+sudo install -d -o root -g pgbrouncer -m 0750 /etc/pgbrouncer
+sudo install -o root -g pgbrouncer -m 0640 \
+  /usr/share/doc/pgbrouncer/examples/pgbrouncer.ini \
+  /etc/pgbrouncer/pgbrouncer.ini
+.fi
+.PP
+Create
+.I /etc/pgbrouncer/userlist.txt
+with the PostgreSQL login names and passwords or SCRAM verifiers. Keep the
+file readable only by root and the service group:
+.PP
+.nf
+sudo install -o root -g pgbrouncer -m 0640 \
+  /path/to/userlist.txt /etc/pgbrouncer/userlist.txt
+.fi
+.PP
+Add a database route to the configuration before enabling the service. The
+sample leaves TCP disabled and creates a socket with mode 0600. To grant access
+to local clients, set
+.B unix_socket_group = pgbrouncer-clients
+and
+.B unix_socket_mode = 0660
+in the configuration, then add only authorized local users to the
+.B pgbrouncer-clients
+group. Keep the password file restricted to the
+.B pgbrouncer
+group.
+.PP
+Enable the service after both files and the database route are ready:
+.PP
+.nf
+sudo systemctl enable --now pgbrouncer.service
+.fi
+.PP
+The service reads the files from
+.IR /etc/pgbrouncer/
+when it starts. After you edit the configuration or credential file, reload
+the service:
+.PP
+.nf
+sudo systemctl reload pgbrouncer.service
+.fi
+.SH FILES
+.TP
+.I /etc/pgbrouncer/pgbrouncer.ini
+Administrator-created service configuration.
+.TP
+.I /etc/pgbrouncer/userlist.txt
+Administrator-created client credentials and backend password entries.
+.TP
+.I /run/pgbrouncer/.s.PGSQL.6433
+Default Unix socket path for the packaged service configuration.
+.TP
+.I /usr/share/doc/pgbrouncer/examples/pgbrouncer.ini
+Copyable service configuration example.
+.TP
+.I /usr/lib/systemd/system/pgbrouncer.service
+Opt-in systemd unit.
+.SH EXAMPLES
+Start one foreground instance with a selected configuration:
+.PP
+.nf
+pgbrouncer /etc/pgbrouncer/pgbrouncer.ini
+.fi
+.SH EXIT STATUS
+The program returns zero after a normal shutdown. It returns a nonzero status
+when it cannot read or validate the configuration, bind a listener, or complete
+startup.
+.SH SEE ALSO
+.BR psql (1),
+.BR systemd.service (5)

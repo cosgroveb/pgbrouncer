@@ -1,0 +1,29 @@
+Build the Debian package from a Git snapshot
+============================================
+
+The changelog records the upstream Git commit in the package version.
+The +ds archive omits the documentation site's prebuilt font and its
+license file. The executable and its tests do not use the font.
+
+From the repository root, create the upstream archive and prepare a
+separate build directory:
+
+    version=$(dpkg-parsechangelog -SVersion)
+    upstream=${version%-*}
+    snapshot=${upstream%+ds}
+    commit=${snapshot##*.}
+    work=$(mktemp -d)
+    git archive --prefix="pgbrouncer-$snapshot/" "$commit" -- . \
+        ':(exclude)debian' ':(exclude)site/static/fonts/*' |
+        xz > "$work/pgbrouncer_${upstream}.orig.tar.xz"
+    tar -xf "$work/pgbrouncer_${upstream}.orig.tar.xz" -C "$work"
+    cp -a debian "$work/pgbrouncer-$snapshot/"
+    cd "$work/pgbrouncer-$snapshot"
+
+On Debian unstable, install the build dependencies and build the package:
+
+    sudo apt-get build-dep .
+    dpkg-buildpackage -us -uc
+
+The parent directory contains the source package and binary packages.
+The build uses Rust crates from Debian packages.

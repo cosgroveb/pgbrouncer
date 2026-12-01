@@ -1,0 +1,27 @@
+[Unit]
+Description=PgBrouncer PostgreSQL transaction pooler
+Documentation=man:pgbrouncer(1)
+ConditionPathExists=/etc/pgbrouncer/pgbrouncer.ini
+ConditionPathExists=/etc/pgbrouncer/userlist.txt
+
+[Service]
+Type=simple
+User=pgbrouncer
+Group=pgbrouncer-clients
+SupplementaryGroups=pgbrouncer
+UMask=0077
+ExecStart=/usr/bin/pgbrouncer /etc/pgbrouncer/pgbrouncer.ini
+ExecReload=/bin/kill -HUP $MAINPID
+RuntimeDirectory=pgbrouncer
+RuntimeDirectoryMode=0750
+NoNewPrivileges=yes
+ProtectControlGroups=yes
+ProtectHome=yes
+ProtectKernelModules=yes
+ProtectKernelTunables=yes
+ProtectSystem=strict
+RestrictSUIDSGID=yes
+CapabilityBoundingSet=
+
+[Install]
+WantedBy=multi-user.target

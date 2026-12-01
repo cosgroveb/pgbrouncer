@@ -1,0 +1,45 @@
+Source: pgbrouncer
+Section: database
+Maintainer: Brian Cosgrove <cosgroveb@gmail.com>
+Build-Depends: debhelper-compat (= 14),
+ dh-sequence-rust,
+ dh-sequence-single-binary,
+ procps <!nocheck>,
+ cargo:native,
+ rustc:native,
+ libstd-rust-dev,
+ librust-base64-0.22+default-dev (>= 0.22.1),
+ librust-bytes-1+default-dev (>= 1.12.1),
+ librust-hmac-0.12+default-dev (>= 0.12.1),
+ librust-libc-0.2+default-dev,
+ librust-md-5-0.11+default-dev,
+ librust-openssl-0.10+default-dev (>= 0.10.82),
+ librust-serde-1+default-dev (>= 1.0.229),
+ librust-serde-1+derive-dev (>= 1.0.229),
+ librust-sha2-0.10+default-dev (>= 0.10.9),
+ librust-stringprep-0.1+default-dev (>= 0.1.5),
+ librust-tokio-1+default-dev (>= 1.54.1),
+ librust-tokio-1+io-util-dev (>= 1.54.1),
+ librust-tokio-1+macros-dev (>= 1.54.1),
+ librust-tokio-1+net-dev (>= 1.54.1),
+ librust-tokio-1+rt-multi-thread-dev (>= 1.54.1),
+ librust-tokio-1+signal-dev (>= 1.54.1),
+ librust-tokio-1+sync-dev (>= 1.54.1),
+ librust-tokio-1+time-dev (>= 1.54.1),
+ librust-tokio-openssl-0.6+default-dev (>= 0.6.5),
+ librust-toml-1+default-dev (>= 1.1.4),
+ librust-zeroize-1+default-dev (>= 1.9.0)
+Standards-Version: 4.7.4
+Homepage: https://pgbrouncer.pages.dev/
+Vcs-Git: https://github.com/cosgroveb/pgbrouncer.git
+Vcs-Browser: https://github.com/cosgroveb/pgbrouncer
+
+Package: pgbrouncer
+Architecture: any
+Depends: procps, ${misc:Depends}, ${shlibs:Depends}
+Built-Using: ${cargo:Built-Using}
+Static-Built-Using: ${cargo:Static-Built-Using}
+Description: transaction connection pooler for PostgreSQL
+ Applications connect to pgbrouncer using the PostgreSQL client protocol.
+ Each client holds a backend connection for one transaction. When the
+ transaction ends, the pool can assign that connection to another client.

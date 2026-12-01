@@ -1,0 +1,16 @@
+#!/usr/bin/make -f
+
+export DEB_BUILD_MAINT_OPTIONS = hardening=+all
+export CARGO_TARGET_DIR = $(CURDIR)/debian/build
+export CARGO_PROFILE_RELEASE_DEBUG = 2
+export RUSTFLAGS += --remap-path-prefix=$(CURDIR)=.
+
+%:
+	dh $@ --buildsystem=rust --builddirectory=debian/build
+
+# The listener tests rebind released ports while other tests spawn processes.
+override_dh_auto_test:
+	RUST_TEST_THREADS=1 dh_auto_test --buildsystem=rust --builddirectory=debian/build
+
+override_dh_installsystemd:
+	dh_installsystemd --no-enable --no-start

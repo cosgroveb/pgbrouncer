@@ -1,0 +1,53 @@
+Format: https://www.debian.org/doc/packaging-manuals/copyright-format/1.0/
+Upstream-Name: pgbrouncer
+Upstream-Contact: Brian Cosgrove <cosgroveb@gmail.com>
+Source: https://github.com/cosgroveb/pgbrouncer
+Files-Excluded: site/static/fonts/*
+Comment: Files-Excluded removes the site-only patched prebuilt font and its SIL Open Font License 1.1 notice.
+
+Files: *
+Copyright: 2026 Brian Cosgrove <cosgroveb@gmail.com>
+License: UNKNOWN
+Comment: The source history attributes the original Rust work and project documentation to Brian Cosgrove. The root COPYRIGHT file contains PgBouncer's ISC notice for Marko Kreen and Skype Technologies OÜ, but the scope of that notice over the original Rust work and local documentation has not been confirmed. Cargo.toml does not declare a license. This license status needs confirmation before distribution.
+
+Files: test/test_copy.py test/test_prepared.py
+Copyright:
+ 2007-2009 Marko Kreen, Skype Technologies OÜ
+ 2026 Brian Cosgrove <cosgroveb@gmail.com>
+License: UNKNOWN
+Comment: The first source commit describes these as ported PgBouncer integration tests but does not identify their source revision or the scope of the ISC notice over Brian's changes. The PgBouncer-derived portions carry the upstream ISC notice. The license for Brian's additions and changes needs confirmation before distribution.
+
+Files: debian/*
+Copyright: 2026 Brian Cosgrove <cosgroveb@gmail.com>
+License: UNKNOWN
+Comment: The license for the Debian packaging files has not been confirmed.
+
+Files: COPYRIGHT
+       vendor/pgbouncer-target-session-attrs-tests/COPYRIGHT
+       vendor/pgbouncer-target-session-attrs-tests/test/*
+       vendor/pgbouncer-transaction-tests/COPYRIGHT
+       vendor/pgbouncer-transaction-tests/include/*
+       vendor/pgbouncer-transaction-tests/pyproject.toml
+       vendor/pgbouncer-transaction-tests/test-config.mak
+       vendor/pgbouncer-transaction-tests/test/*
+Copyright: 2007-2009 Marko Kreen, Skype Technologies OÜ
+License: ISC
+Comment: The vendored target-session-attrs tests come from PgBouncer commit 5195b6302936e5b4149f546887ad730af0b834a2. The other vendored tests come from PgBouncer commit ac3bb6d748cefc9470c2c66e061549a59a072ce3. The root COPYRIGHT notice is listed here as a file; this stanza does not assert that it licenses the original Rust work.
+
+License: ISC
+ Permission to use, copy, modify, and/or distribute this software for any
+ purpose with or without fee is hereby granted, provided that the above
+ copyright notice and this permission notice appear in all copies.
+ .
+ THE SOFTWARE IS PROVIDED "AS IS" AND THE AUTHOR DISCLAIMS ALL WARRANTIES
+ WITH REGARD TO THIS SOFTWARE INCLUDING ALL IMPLIED WARRANTIES OF
+ MERCHANTABILITY AND FITNESS. IN NO EVENT SHALL THE AUTHOR BE LIABLE FOR
+ ANY SPECIAL, DIRECT, INDIRECT, OR CONSEQUENTIAL DAMAGES OR ANY DAMAGES
+ WHATSOEVER RESULTING FROM LOSS OF USE, DATA OR PROFITS, WHETHER IN AN
+ ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING OUT OF
+ OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
+
+License: UNKNOWN
+ No license grant has been confirmed for the files associated with this
+ status. This label records the unresolved license status. It does not grant
+ permission to copy, modify, or distribute those files.

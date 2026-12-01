@@ -1,0 +1,6 @@
+Version: 5
+Template: GitHub
+Owner: cosgroveb
+Project: pgbrouncer
+Dversion-Mangle: auto
+Repack-Suffix: +ds

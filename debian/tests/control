@@ -1,0 +1,2 @@
+Tests: smoke
+Depends: @, postgresql, postgresql-client, postgresql-common
