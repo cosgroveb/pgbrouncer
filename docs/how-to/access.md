@@ -34,7 +34,7 @@ Configure a local application to authenticate as its own PostgreSQL role. SCRAM 
 4. Start the daemon with the configuration file. If the daemon already uses the configured listeners, reload it from its admin console. Changes to the listener address or socket directory require a restart.
 
    ```sh
-   cargo run -- pgbrouncer.ini
+   pgbrouncer pgbrouncer.ini
    ```
 
 5. From the configuration directory, connect through the socket as the application. Enter the password at the prompt. Replace `app_user` with the PostgreSQL role.

@@ -56,8 +56,25 @@ default_pool_size = 10
 
 Save the file as `pgbrouncer.ini`. Create the socket directory next to it. Grant directory access to the daemon and the OS users permitted to use the application. If the socket needs a specific group, set `unix_socket_group` to that group and grant the daemon permission to use it. Put each permitted PostgreSQL login in `userlist.txt` as a pair of double-quoted fields, for example `"local_app" ""` for a trust-only frontend role. For a route with a fixed backend user, put that user's PostgreSQL credential in the file as well. For backend MD5 authentication, the daemon can use the role's PostgreSQL MD5 verifier. Restrict the credential file to the daemon's OS user.
 
+Install the `pgbrouncer` executable on the daemon host. From the directory containing `pgbrouncer.ini`, start the daemon with:
+
 ```sh
-cargo run -- pgbrouncer.ini
+pgbrouncer pgbrouncer.ini
+```
+
+To install a downloaded or locally built Debian package file, run this command from a directory with exactly one matching `.deb` file:
+
+```sh
+sudo apt install ./pgbrouncer_*.deb
+```
+
+This command installs the local file. Installing by package name requires a configured Debian archive that provides `pgbrouncer`.
+
+To run from a Rust checkout, build the release binary and invoke it directly from the checkout root:
+
+```sh
+cargo build --release
+./target/release/pgbrouncer pgbrouncer.ini
 ```
 
 From another terminal in the same directory, connect to the application. To open the admin console with the daemon owner's implicit local access, run the second command as the same OS user that runs the daemon.
