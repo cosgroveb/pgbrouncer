@@ -92,3 +92,9 @@ psql -X "host=$PWD/sockets port=6432 dbname=pgbouncer user=pgbouncer"
 **Cannot**
 
 - A client cannot connect over TCP while `listen_addr` is empty. Enabling a loopback TCP listener allows local processes to reach it without the Unix socket directory permissions.
+
+## License
+
+pgbrouncer's original code, tests, documentation, and Debian packaging use the [ISC license](LICENSE).
+The tests copied from PgBouncer retain [PgBouncer's ISC notice](COPYRIGHT).
+The documentation font uses the [SIL Open Font License 1.1](site/static/fonts/LICENSE.txt).
